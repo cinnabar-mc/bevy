@@ -20,6 +20,7 @@ use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle, Rende
 use bevy_camera::{ManualTextureViewHandle, NormalizedRenderTarget, RenderTarget};
 use bevy_color::{ColorToPacked, LinearRgba, Srgba};
 use bevy_derive::{Deref, DerefMut};
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{
     component::ComponentIdFor, entity::EntityHashMap, message::message_update_system, prelude::*,
     system::SystemState,
@@ -53,6 +54,10 @@ use wgpu::{CommandEncoder, Extent3d, TextureFormat};
 #[reflect(Debug, Event)]
 pub struct ScreenshotCaptured {
     pub entity: Entity,
+    /// The [`FrameCount`] main-world systems saw during the update whose rendered output the
+    /// image holds. A request the renderer cannot serve right away, such as one for a minimized
+    /// window or an image not yet on the GPU, is captured on a later frame than it was made on.
+    pub frame_count: u32,
     #[deref]
     pub image: Image,
 }
@@ -124,7 +129,7 @@ struct ScreenshotPreparedState {
 }
 
 #[derive(Resource, Deref, DerefMut)]
-pub struct CapturedScreenshots(pub Arc<Mutex<Receiver<(Entity, Image)>>>);
+pub struct CapturedScreenshots(pub Arc<Mutex<Receiver<ScreenshotCaptured>>>);
 
 #[derive(Resource, Deref, DerefMut, Default)]
 struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
@@ -133,7 +138,7 @@ struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
 struct RenderScreenshotsPrepared(EntityHashMap<ScreenshotPreparedState>);
 
 #[derive(Resource, Deref, DerefMut)]
-struct RenderScreenshotsSender(Sender<(Entity, Image)>);
+struct RenderScreenshotsSender(Sender<ScreenshotCaptured>);
 
 /// Saves the captured screenshot to disk at the provided path.
 ///
@@ -283,9 +288,9 @@ pub fn trigger_screenshots(
     captured_screenshots: ResMut<CapturedScreenshots>,
 ) {
     let captured_screenshots = captured_screenshots.lock().unwrap();
-    while let Ok((entity, image)) = captured_screenshots.try_recv() {
-        commands.entity(entity).insert(Captured);
-        commands.trigger(ScreenshotCaptured { image, entity });
+    while let Ok(captured) = captured_screenshots.try_recv() {
+        commands.entity(captured.entity).insert(Captured);
+        commands.trigger(captured);
     }
 }
 
@@ -739,6 +744,10 @@ pub(crate) fn collect_screenshots(world: &mut World) {
 
     let sender = world.resource::<RenderScreenshotsSender>().deref().clone();
     let prepared = world.resource::<RenderScreenshotsPrepared>();
+    if prepared.is_empty() {
+        return;
+    }
+    let frame_count = captured_frame(*world.resource::<FrameCount>());
 
     for (entity, prepared) in prepared.iter() {
         let entity = *entity;
@@ -784,9 +793,10 @@ pub(crate) fn collect_screenshots(world: &mut World) {
                 result.truncate(initial_row_bytes * height as usize);
             }
 
-            if let Err(e) = sender.send((
+            if let Err(e) = sender.send(ScreenshotCaptured {
                 entity,
-                Image::new(
+                frame_count,
+                image: Image::new(
                     Extent3d {
                         width,
                         height,
@@ -797,13 +807,20 @@ pub(crate) fn collect_screenshots(world: &mut World) {
                     texture_format,
                     RenderAssetUsages::MAIN_WORLD,
                 ),
-            )) {
+            }) {
                 error!("Failed to send screenshot: {}", e);
             }
         };
 
         AsyncComputeTaskPool::get().spawn(finish).detach();
     }
+}
+
+/// Returns the main-world frame a render-world frame draws: the render world receives the
+/// [`FrameCount`] after [`update_frame_count`](bevy_diagnostic::update_frame_count) has advanced it
+/// for the next update.
+fn captured_frame(render_frame: FrameCount) -> u32 {
+    render_frame.0.wrapping_sub(1)
 }
 
 #[cfg(test)]
@@ -933,6 +950,19 @@ mod recovery_tests {
 mod tests {
     use super::*;
     use bevy_ecs::{entity_disabling::Disabled, schedule::Schedule};
+
+    #[test]
+    fn a_capture_names_the_frame_main_world_systems_saw_while_drawing_it() {
+        use bevy_ecs::system::RunSystemOnce;
+        let mut main = World::new();
+        main.insert_resource(FrameCount(41));
+        let drawn = main.resource::<FrameCount>().0;
+        main.run_system_once(bevy_diagnostic::update_frame_count)
+            .unwrap();
+        // The render world receives the main world's count once its update has finished.
+        assert_eq!(captured_frame(*main.resource::<FrameCount>()), drawn);
+        assert_eq!(captured_frame(FrameCount(0)), u32::MAX);
+    }
 
     #[test]
     fn clearing_despawns_only_captured_screenshots() {
