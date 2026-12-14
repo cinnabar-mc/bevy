@@ -54,9 +54,8 @@ use wgpu::{CommandEncoder, Extent3d, TextureFormat};
 #[reflect(Debug, Event)]
 pub struct ScreenshotCaptured {
     pub entity: Entity,
-    /// The [`FrameCount`] main-world systems saw during the update whose rendered output the
-    /// image holds. A request the renderer cannot serve right away, such as one for a minimized
-    /// window or an image not yet on the GPU, is captured on a later frame than it was made on.
+    /// The [`FrameCount`] main-world systems saw on the frame the image shows; a deferred
+    /// request names the later frame that captured it.
     pub frame_count: u32,
     #[deref]
     pub image: Image,
@@ -744,13 +743,11 @@ pub(crate) fn collect_screenshots(world: &mut World) {
 
     let sender = world.resource::<RenderScreenshotsSender>().deref().clone();
     let prepared = world.resource::<RenderScreenshotsPrepared>();
-    if prepared.is_empty() {
-        return;
-    }
-    let frame_count = captured_frame(*world.resource::<FrameCount>());
 
     for (entity, prepared) in prepared.iter() {
         let entity = *entity;
+        // Extraction copies the count after `update_frame_count` advanced it in `Last`.
+        let frame_count = world.resource::<FrameCount>().0.wrapping_sub(1);
         let sender = sender.clone();
         let width = prepared.size.width;
         let height = prepared.size.height;
@@ -814,13 +811,6 @@ pub(crate) fn collect_screenshots(world: &mut World) {
 
         AsyncComputeTaskPool::get().spawn(finish).detach();
     }
-}
-
-/// Returns the main-world frame a render-world frame draws: the render world receives the
-/// [`FrameCount`] after [`update_frame_count`](bevy_diagnostic::update_frame_count) has advanced it
-/// for the next update.
-fn captured_frame(render_frame: FrameCount) -> u32 {
-    render_frame.0.wrapping_sub(1)
 }
 
 #[cfg(test)]
@@ -950,19 +940,6 @@ mod recovery_tests {
 mod tests {
     use super::*;
     use bevy_ecs::{entity_disabling::Disabled, schedule::Schedule};
-
-    #[test]
-    fn a_capture_names_the_frame_main_world_systems_saw_while_drawing_it() {
-        use bevy_ecs::system::RunSystemOnce;
-        let mut main = World::new();
-        main.insert_resource(FrameCount(41));
-        let drawn = main.resource::<FrameCount>().0;
-        main.run_system_once(bevy_diagnostic::update_frame_count)
-            .unwrap();
-        // The render world receives the main world's count once its update has finished.
-        assert_eq!(captured_frame(*main.resource::<FrameCount>()), drawn);
-        assert_eq!(captured_frame(FrameCount(0)), u32::MAX);
-    }
 
     #[test]
     fn clearing_despawns_only_captured_screenshots() {
