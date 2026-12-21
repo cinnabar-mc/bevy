@@ -1,4 +1,6 @@
 use crate::renderer::wgpu_wrapper;
+#[cfg(target_os = "linux")]
+use crate::renderer::RenderAdapterInfo;
 use crate::sync_world::{MainEntity, RenderEntity, SyncToRenderWorld};
 use crate::{camera::extract_cameras, renderer::RenderQueue};
 use crate::{
@@ -322,7 +324,7 @@ pub fn prepare_windows(
     mut windows: Query<(MainEntity, &mut ExtractedWindow, Option<&mut SurfaceData>)>,
     render_device: Res<RenderDevice>,
     sorted_cameras: Res<crate::camera::SortedCameras>,
-    #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
+    #[cfg(target_os = "linux")] render_adapter_info: Res<RenderAdapterInfo>,
 ) {
     for (main_entity, mut window, maybe_surface_data) in &mut windows {
         if !window.is_drawable(render_device.limits().max_texture_dimension_2d) {
@@ -363,22 +365,14 @@ pub fn prepare_windows(
         // application state.
         // see https://github.com/bevyengine/bevy/pull/5957
         // and https://github.com/gfx-rs/wgpu/issues/1218
+        //
+        // The surface presents on the chosen adapter, so its cached info answers the
+        // same question. Enumerating adapters here used to run on every timeout and
+        // could block the render thread for seconds while memory was under pressure.
         #[cfg(target_os = "linux")]
         let may_erroneously_timeout = || {
-            bevy_tasks::IoTaskPool::get().scope(|scope| {
-                scope.spawn(async {
-                    render_instance
-                        .enumerate_adapters(wgpu::Backends::VULKAN)
-                        .await
-                        .iter()
-                        .any(|adapter| {
-                            let name = adapter.get_info().name;
-                            name.starts_with("Radeon")
-                                || name.starts_with("AMD")
-                                || name.starts_with("Intel")
-                        })
-                });
-            })[0]
+            let name = &render_adapter_info.name;
+            name.starts_with("Radeon") || name.starts_with("AMD") || name.starts_with("Intel")
         };
 
         // Acquisition already reports Validation in its result. Capture that error here so
