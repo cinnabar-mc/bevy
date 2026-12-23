@@ -1423,7 +1423,7 @@ fn main_texture_view_formats(
 pub fn prepare_view_targets(
     mut commands: Commands,
     clear_color_global: Res<ClearColor>,
-    render_adapter: Res<RenderAdapter>,
+    render_adapter: Option<Res<RenderAdapter>>,
     render_device: Res<RenderDevice>,
     mut texture_cache: ResMut<TextureCache>,
     cameras: Query<(
@@ -1439,7 +1439,10 @@ pub fn prepare_view_targets(
 ) {
     main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
 
-    let downlevel_flags = render_adapter.get_downlevel_capabilities().flags;
+    // Without an adapter, assume no optional capabilities.
+    let downlevel_flags = render_adapter.map_or(DownlevelFlags::empty(), |adapter| {
+        adapter.get_downlevel_capabilities().flags
+    });
     let mut textures = <HashMap<_, _>>::default();
     for (entity, camera, view, texture_usage, msaa, resolved_space) in cameras.iter() {
         let Some(target_size) = camera.physical_target_size else {
@@ -1563,8 +1566,9 @@ mod tests {
     use crate::test_utils::create_dummy_renderer;
     use bevy_ecs::schedule::ScheduleLabel;
     use bevy_math::UVec2;
+    use bevy_platform::future::block_on;
     use bevy_utils::default;
-    use wgpu::TextureViewDescriptor;
+    use wgpu::{ErrorFilter, TextureViewDescriptor};
 
     const SRGB_TO_UNORM: [(TextureFormat, TextureFormat); 2] = [
         (TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm),
@@ -1681,6 +1685,27 @@ mod tests {
                 main_texture_view_formats(format, usage, unsupported).is_empty(),
                 "{format:?}"
             );
+        }
+    }
+
+    /// Worlds without a [`RenderAdapter`] still prepare main textures, listing no view formats.
+    #[test]
+    fn main_textures_list_no_view_formats_without_an_adapter() {
+        for (srgb, unorm) in SRGB_TO_UNORM {
+            for (format, counterpart) in [(srgb, unorm), (unorm, srgb)] {
+                let usages = CameraMainTextureUsages::default().0;
+                let mut view = TestView::new(format, usages, Msaa::Off);
+                view.world.remove_resource::<RenderAdapter>().unwrap();
+                let texture = view.prepare(UVec2::new(4, 4)).main_texture().clone();
+
+                let device = view.world.resource::<RenderDevice>().wgpu_device();
+                let scope = device.push_error_scope(ErrorFilter::Validation);
+                texture.create_view(&TextureViewDescriptor {
+                    format: Some(counterpart),
+                    ..default()
+                });
+                assert!(block_on(scope.pop()).is_some(), "{format:?}");
+            }
         }
     }
 
