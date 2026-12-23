@@ -102,6 +102,12 @@ impl ExtractedWindow {
         )
     }
 
+    /// The queue depth to request for this window's surface, before wgpu clamps it.
+    fn requested_frame_latency(&self) -> u32 {
+        self.desired_maximum_frame_latency
+            .map_or(DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY, NonZero::get)
+    }
+
     /// Releases both retained handles before configuring or replacing a surface.
     fn clear_swapchain_texture(&mut self) {
         self.swap_chain_texture_view = None;
@@ -210,6 +216,8 @@ fn extract_windows(
             );
             extracted_window.present_mode = window.present_mode;
         }
+
+        extracted_window.desired_maximum_frame_latency = window.desired_maximum_frame_latency;
     }
 
     // Remove the components instead of despawn the synced render entity here:
@@ -286,6 +294,21 @@ impl SurfaceData {
         self.configuration.format = format;
         self.configuration.color_space = color_space;
         self.configuration.view_formats = self.texture_view_format.into_iter().collect();
+        if let Some(surface) = self.surface() {
+            render_device.configure_surface(surface, &self.configuration);
+        }
+    }
+
+    /// Whether `window` requests a queue depth other than the configured one. Compares requests,
+    /// so a depth wgpu clamps is not configured again every frame.
+    pub(super) fn frame_latency_changed(&self, window: &ExtractedWindow) -> bool {
+        self.configuration.desired_maximum_frame_latency != window.requested_frame_latency()
+    }
+
+    /// Reconfigures the surface with a new queue depth and otherwise unchanged settings. Drop
+    /// every view of the window's swap chain texture before calling this.
+    fn set_frame_latency(&mut self, render_device: &RenderDevice, frame_latency: u32) {
+        self.configuration.desired_maximum_frame_latency = frame_latency;
         if let Some(surface) = self.surface() {
             render_device.configure_surface(surface, &self.configuration);
         }
@@ -424,8 +447,9 @@ pub fn need_surface_configuration(
 ) -> bool {
     for (window, surface) in &windows {
         if window.is_drawable(render_device.limits().max_texture_dimension_2d)
-            && (surface.is_none_or(SurfaceData::needs_reconfiguration)
-                || window.size_changed
+            && (surface.is_none_or(|surface| {
+                surface.needs_reconfiguration() || surface.frame_latency_changed(window)
+            }) || window.size_changed
                 || window.present_mode_changed)
         {
             return true;
@@ -498,10 +522,7 @@ pub fn create_surfaces(
                 height: window.physical_height,
                 usage: TextureUsages::RENDER_ATTACHMENT,
                 present_mode,
-                desired_maximum_frame_latency: window
-                    .desired_maximum_frame_latency
-                    .map(NonZero::<u32>::get)
-                    .unwrap_or(DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY),
+                desired_maximum_frame_latency: window.requested_frame_latency(),
                 alpha_mode: match window.alpha_mode {
                     CompositeAlphaMode::Auto => wgpu::CompositeAlphaMode::Auto,
                     CompositeAlphaMode::Opaque => wgpu::CompositeAlphaMode::Opaque,
@@ -548,10 +569,14 @@ pub fn create_surfaces(
             }
             data.configuration.width = window.physical_width;
             data.configuration.height = window.physical_height;
+            data.configuration.desired_maximum_frame_latency = window.requested_frame_latency();
             let caps = data.surface().unwrap().get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
             render_device.configure_surface(data.surface().unwrap(), &data.configuration);
             data.recovery.configured();
+        } else if data.frame_latency_changed(&window) {
+            window.clear_swapchain_texture();
+            data.set_frame_latency(&render_device, window.requested_frame_latency());
         }
     }
 }
@@ -602,13 +627,30 @@ fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> w
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_ecs::{message::Messages, schedule::Schedule};
+    use crate::{
+        camera::ExtractedCamera,
+        render_resource::{Texture, TextureId},
+        test_utils::create_dummy_renderer,
+        texture::{CachedTexture, ColorAttachment, OutputColorAttachment, TextureCache},
+        view::{cleanup_view_targets_for_resize, MainTargetTextures, ViewTarget},
+    };
+    use alloc::sync::Arc;
+    use bevy_camera::RenderTarget;
+    use bevy_ecs::{
+        change_detection::Tick,
+        entity_disabling::Disabled,
+        message::Messages,
+        schedule::{Schedule, ScheduleLabel},
+    };
     use bevy_extract::MainWorld;
-    use bevy_window::{RawHandleWrapper, WindowWrapper};
+    use bevy_window::{RawHandleWrapper, WindowRef, WindowWrapper};
+    use core::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
     use wgpu::rwh::{
         DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
         RawWindowHandle, WebDisplayHandle, WebWindowHandle, WindowHandle,
     };
+    use wgpu::{Extent3d, TextureDescriptor, TextureDimension};
 
     /// A window handle that is never used to create a surface.
     struct NoSurface;
@@ -692,5 +734,308 @@ mod tests {
         assert!(render_world
             .entity(render_window)
             .contains::<PrimaryWindow>());
+    }
+
+    fn frame_latency(depth: u32) -> Option<NonZero<u32>> {
+        Some(NonZero::new(depth).unwrap())
+    }
+
+    /// Extraction follows a live queue depth change, not only the depth the window opened with.
+    #[test]
+    fn a_live_frame_latency_change_is_extracted() {
+        let (mut render_world, render_window) = worlds_with_primary_window();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(extract_windows);
+        schedule.run(&mut render_world);
+
+        let mut main_world = render_world.resource_mut::<MainWorld>();
+        let mut windows = main_world.query::<&mut Window>();
+        windows
+            .single_mut(&mut main_world)
+            .unwrap()
+            .desired_maximum_frame_latency = frame_latency(1);
+        schedule.run(&mut render_world);
+
+        let window = render_world.get::<ExtractedWindow>(render_window).unwrap();
+        assert_eq!(window.desired_maximum_frame_latency, frame_latency(1));
+        assert!(!window.size_changed && !window.present_mode_changed);
+    }
+
+    /// A component registered to hide entities from queries, like `Disabled`.
+    #[derive(Component)]
+    struct CustomDisabled;
+
+    /// A render world with a window configured for a queue depth of 2.
+    struct ConfiguredWindow {
+        world: World,
+        window: Entity,
+        /// Renders to `window`.
+        camera: Entity,
+        /// Disabled and moved to another window, but still holds a view of an old back buffer.
+        retained_camera: Entity,
+        /// The number of live texture views at each surface configuration.
+        configurations: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl ConfiguredWindow {
+        /// The noop backend has no surface capabilities, so it rejects each configuration with an
+        /// error, which is where configurations are recorded.
+        fn new() -> Self {
+            let (instance, adapter, device, _) = create_dummy_renderer();
+            let configurations = Arc::new(Mutex::new(Vec::new()));
+            let (recorded, reporter) = (configurations.clone(), instance.clone());
+            device.wgpu_device().on_uncaptured_error(Arc::new(move |_| {
+                recorded.lock().unwrap().push(live_texture_views(&reporter));
+            }));
+
+            let handle = RawHandleWrapper::new(&WindowWrapper::new(NoSurface)).unwrap();
+            // SAFETY: the noop backend never uses the handles.
+            let surface = unsafe {
+                instance.create_surface_unsafe(SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(handle.get_display_handle()),
+                    raw_window_handle: handle.get_window_handle(),
+                })
+            }
+            .unwrap();
+
+            let mut world = World::new();
+            world.register_disabling_component::<CustomDisabled>();
+            let main_window = world.spawn_empty().id();
+            let other_main_window = world.spawn_empty().id();
+            let output = texture(&device).default_view;
+            let window = world
+                .spawn((
+                    MainEntity::from(main_window),
+                    ExtractedWindow {
+                        physical_width: 4,
+                        physical_height: 4,
+                        present_mode: PresentMode::Fifo,
+                        desired_maximum_frame_latency: frame_latency(2),
+                        swap_chain_texture_view: Some(output.clone()),
+                        swap_chain_texture: None,
+                        swap_chain_texture_format: Some(FORMAT),
+                        swap_chain_texture_view_format: Some(FORMAT),
+                        size_changed: false,
+                        present_mode_changed: false,
+                        alpha_mode: CompositeAlphaMode::Auto,
+                        needs_initial_present: false,
+                    },
+                    handle,
+                    SurfaceData {
+                        surface: Some(WgpuSurface::new(surface)),
+                        recovery: SurfaceRecovery::default(),
+                        configuration: SurfaceConfiguration {
+                            usage: TextureUsages::RENDER_ATTACHMENT,
+                            format: FORMAT,
+                            width: 4,
+                            height: 4,
+                            present_mode: wgpu::PresentMode::Fifo,
+                            desired_maximum_frame_latency: 2,
+                            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+                            view_formats: vec![],
+                            color_space: wgpu::SurfaceColorSpace::Auto,
+                        },
+                        texture_view_format: None,
+                    },
+                ))
+                .id();
+            let current_camera = world.spawn(camera(&device, main_window, output)).id();
+            let old_output = texture(&device).default_view;
+            let retained_camera = world
+                .spawn((camera(&device, other_main_window, old_output), Disabled))
+                .id();
+            world.insert_resource(instance);
+            world.insert_resource(adapter);
+            world.insert_resource(device);
+            Self {
+                world,
+                window,
+                camera: current_camera,
+                retained_camera,
+                configurations,
+            }
+        }
+
+        fn extracted_window(&mut self) -> Mut<'_, ExtractedWindow> {
+            self.world.get_mut(self.window).unwrap()
+        }
+
+        fn needs_configuration(&mut self) -> bool {
+            self.world
+                .run_system_once(need_surface_configuration)
+                .unwrap()
+        }
+
+        /// Runs the two systems in the order [`ViewPlugin`](crate::view::ViewPlugin) gives them.
+        fn configure_surfaces(&mut self) {
+            let mut schedule = Schedule::default();
+            schedule.add_systems((
+                cleanup_view_targets_for_resize.before(create_surfaces),
+                create_surfaces.run_if(need_surface_configuration),
+            ));
+            schedule.run(&mut self.world);
+        }
+
+        fn has_output(&self, camera: Entity) -> bool {
+            let view_target = self.world.get::<ViewTarget>(camera).unwrap();
+            view_target.out_texture().is_some()
+        }
+
+        fn main_textures(&self) -> [TextureId; 4] {
+            let [a, b] = [self.camera, self.retained_camera]
+                .map(|camera| self.world.get::<ViewTarget>(camera).unwrap());
+            [
+                a.main_texture(),
+                a.main_texture_other(),
+                b.main_texture(),
+                b.main_texture_other(),
+            ]
+            .map(Texture::id)
+        }
+    }
+
+    const FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+
+    fn live_texture_views(instance: &RenderInstance) -> usize {
+        let report = instance.generate_report().unwrap();
+        report.hub_report().texture_views.num_allocated
+    }
+
+    fn texture(device: &RenderDevice) -> CachedTexture {
+        TextureCache::default().get(
+            device,
+            TextureDescriptor {
+                label: None,
+                size: Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: FORMAT,
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            },
+        )
+    }
+
+    /// A camera targeting `main_window`, with main textures of its own and `output` as its output.
+    fn camera(device: &RenderDevice, main_window: Entity, output: TextureView) -> impl Bundle {
+        let main_texture = Arc::new(AtomicUsize::new(0));
+        (
+            ExtractedCamera {
+                target: RenderTarget::Window(WindowRef::Entity(main_window)).normalize(None),
+                physical_viewport_size: None,
+                physical_target_size: None,
+                viewport: None,
+                schedule: Render.intern(),
+                order: 0,
+                output_mode: default(),
+                msaa_writeback: default(),
+                clear_color: default(),
+                sorted_camera_index_for_target: 0,
+                exposure: 1.0,
+                hdr: false,
+            },
+            ViewTarget {
+                main_textures: MainTargetTextures {
+                    a: ColorAttachment::new(texture(device), None, None, None),
+                    b: ColorAttachment::new(texture(device), None, None, None),
+                    main_texture: main_texture.clone(),
+                },
+                main_texture_format: FORMAT,
+                main_texture,
+                out_texture: Some(OutputColorAttachment::new(output, FORMAT)),
+            },
+        )
+    }
+
+    fn surface_added(world: &World, window: Entity) -> Tick {
+        let window = world.entity(window);
+        window.get_change_ticks::<SurfaceData>().unwrap().added
+    }
+
+    /// A queue depth change reconfigures the same surface once and keeps the main textures, after
+    /// releasing every view of the old swap chain, which DXGI requires.
+    #[test]
+    fn a_frame_latency_change_reconfigures_the_surface_in_place() {
+        let mut test = ConfiguredWindow::new();
+        let added = surface_added(&test.world, test.window);
+        let main_textures = test.main_textures();
+        let instance = test.world.resource::<RenderInstance>().clone();
+        assert_eq!(live_texture_views(&instance), main_textures.len() + 2);
+        assert!(!test.needs_configuration());
+
+        test.extracted_window().desired_maximum_frame_latency = frame_latency(1);
+        assert!(test.needs_configuration());
+        test.configure_surfaces();
+
+        // Only the views of the main textures were left when the surface was configured.
+        assert_eq!(*test.configurations.lock().unwrap(), [main_textures.len()]);
+        assert_eq!(test.main_textures(), main_textures);
+        assert!(!test.has_output(test.camera) && !test.has_output(test.retained_camera));
+        assert_eq!(surface_added(&test.world, test.window), added);
+        assert!(test.extracted_window().swap_chain_texture_view.is_none());
+        let surface = test.world.get::<SurfaceData>(test.window).unwrap();
+        let configuration = surface.configuration();
+        assert_eq!(configuration.desired_maximum_frame_latency, 1);
+        assert_eq!((configuration.width, configuration.height), (4, 4));
+        assert!(!test.needs_configuration());
+    }
+
+    /// No disabling component, built in or registered by an app, hides an output from its release.
+    #[test]
+    fn a_frame_latency_change_releases_the_outputs_of_disabled_cameras() {
+        let mut test = ConfiguredWindow::new();
+        let retained_camera = test.retained_camera;
+        test.world.entity_mut(test.camera).insert(CustomDisabled);
+        test.world
+            .entity_mut(retained_camera)
+            .insert(CustomDisabled);
+        test.extracted_window().desired_maximum_frame_latency = frame_latency(1);
+        test.world
+            .run_system_once(cleanup_view_targets_for_resize)
+            .unwrap();
+        assert!(!test.has_output(test.camera));
+        assert!(!test.has_output(retained_camera));
+    }
+
+    /// A depth change waiting on a minimized window leaves outputs alone until it can be applied.
+    #[test]
+    fn a_frame_latency_change_of_a_minimized_window_keeps_outputs() {
+        let mut test = ConfiguredWindow::new();
+        let mut window = test.extracted_window();
+        window.desired_maximum_frame_latency = frame_latency(1);
+        window.physical_width = 0;
+        window.physical_height = 0;
+        assert!(!test.needs_configuration());
+        test.configure_surfaces();
+        assert!(test.has_output(test.camera) && test.has_output(test.retained_camera));
+        assert!(test.configurations.lock().unwrap().is_empty());
+
+        let mut window = test.extracted_window();
+        window.physical_width = 4;
+        window.physical_height = 4;
+        test.configure_surfaces();
+        assert!(!test.has_output(test.camera) && !test.has_output(test.retained_camera));
+        assert_eq!(test.configurations.lock().unwrap().len(), 1);
+    }
+
+    /// A resize still rebuilds the view target, also when the queue depth changes with it.
+    #[test]
+    fn a_resize_still_removes_the_view_target() {
+        for depth in [2, 1] {
+            let mut test = ConfiguredWindow::new();
+            let mut window = test.extracted_window();
+            window.size_changed = true;
+            window.desired_maximum_frame_latency = frame_latency(depth);
+            assert!(test.needs_configuration());
+            test.world
+                .run_system_once(cleanup_view_targets_for_resize)
+                .unwrap();
+            assert!(!test.world.entity(test.camera).contains::<ViewTarget>());
+        }
     }
 }
