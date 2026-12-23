@@ -1044,8 +1044,9 @@ impl ViewTarget {
         }
     }
 
-    /// The size of the final texture this view will render to, if any. Known while preparing,
-    /// also when the texture itself is acquired later.
+    /// The size of the texture behind [`Self::out_texture`], if any. This is the size of its mip 0,
+    /// also when the output view selects a smaller mip. Known while preparing, also when the
+    /// texture itself is acquired later.
     #[inline]
     pub fn out_texture_size(&self) -> Option<UVec2> {
         match &self.out_texture {

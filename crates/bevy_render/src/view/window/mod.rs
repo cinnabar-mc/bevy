@@ -88,7 +88,9 @@ fn deferred_acquisition_systems() -> ScheduleConfigs<ScheduleSystem> {
 /// [`out_texture_size`](super::ViewTarget::out_texture_size) and
 /// [`out_texture_view_format`](super::ViewTarget::out_texture_view_format) are known, so an app
 /// that enables this must read those while preparing. If no texture can be acquired, the
-/// [`ViewTarget`](super::ViewTarget) is removed before [`RenderSystems::Render`].
+/// [`ViewTarget`](super::ViewTarget) is removed before [`RenderSystems::Render`]. As with early
+/// acquisition, a camera with [`ClearColorConfig::None`](bevy_camera::ClearColorConfig::None)
+/// keeps its [`ViewTarget`](super::ViewTarget), without an output.
 ///
 /// A window with a pending screenshot still acquires in [`RenderSystems::PrepareViews`], because
 /// a capture is only prepared once its frame can be shown. Bevy never inserts this resource.
@@ -399,7 +401,11 @@ pub fn prepare_windows(
     screenshots: Option<Res<RenderScreenshotTargets>>,
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
 ) {
-    for (main_entity, mut window, maybe_surface_data) in &mut windows {
+    for (main_entity, mut window, mut maybe_surface_data) in &mut windows {
+        // A window disabled before its late acquisition still has last frame's decision.
+        if let Some(surface_data) = &mut maybe_surface_data {
+            surface_data.acquire_deferred = false;
+        }
         if !window.is_drawable(render_device.limits().max_texture_dimension_2d) {
             window.clear_swapchain_texture();
             continue;
@@ -436,6 +442,8 @@ pub fn prepare_windows(
                 .as_ref()
                 .is_some_and(|s| s.captures_window(main_entity))
         {
+            // Extraction skips a disabled main window, which leaves the view of a presented texture.
+            window.swap_chain_texture_view = None;
             let format = surface_data.configuration.format;
             window.swap_chain_texture_format = Some(format);
             window.swap_chain_texture_view_format = Some(format.add_srgb_suffix());
@@ -1283,7 +1291,9 @@ mod tests {
                 })
                 .in_set(RenderSystems::PrepareBindGroups),
                 (|view: Option<Res<AcquiredView>>, mut window: Single<&mut ExtractedWindow>| {
-                    window.swap_chain_texture_view = view.map(|view| view.0.clone());
+                    if let Some(view) = view {
+                        window.swap_chain_texture_view = Some(view.0.clone());
+                    }
                 })
                 .after(acquire_deferred_swap_chains)
                 .before(attach_deferred_outputs),
@@ -1350,6 +1360,62 @@ mod tests {
             assert_eq!(surface.recovery.needs_configuration(), configure);
             assert_eq!(surface.recovery.needs_recreation(), recreate);
         }
+    }
+
+    /// The view of a presented texture, which extraction keeps while the main window is disabled,
+    /// is replaced by the late acquisition.
+    #[test]
+    fn a_deferred_acquisition_replaces_a_stale_view() {
+        let mut test =
+            ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+        test.world.init_resource::<DeferSwapChainAcquisition>();
+        let device = test.world.resource::<RenderDevice>().clone();
+        let view = texture(&device).default_view;
+        test.world.insert_resource(AcquiredView(view.clone()));
+        let mut window = test.extracted_window();
+        window.swap_chain_texture_view = Some(texture(&device).default_view);
+        assert!(window.swap_chain_texture.is_none());
+
+        let seen = test.render_frame();
+        assert_eq!(seen.rendered, [Some(view.id()); 2]);
+        assert_eq!(seen.prepared, [DEFERRED_OUTPUT; 2]);
+        assert_eq!(seen.acquisitions, [0, 0, 1]);
+    }
+
+    /// The view of a presented texture does not keep cameras rendering when the late acquisition
+    /// fails.
+    #[test]
+    fn a_failed_deferred_acquisition_drops_a_stale_view() {
+        let mut test =
+            ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+        test.world.init_resource::<DeferSwapChainAcquisition>();
+        let stale = texture(test.world.resource::<RenderDevice>()).default_view;
+        let mut window = test.extracted_window();
+        window.swap_chain_texture_view = Some(stale);
+        assert!(window.swap_chain_texture.is_none());
+
+        let seen = test.render_frame();
+        assert!(seen.rendered.is_empty());
+        assert!(!test.world.entity(test.camera).contains::<ViewTarget>());
+        assert_eq!(seen.prepared, [DEFERRED_OUTPUT; 2]);
+        assert_eq!(seen.acquisitions, [0, 0, 1]);
+    }
+
+    /// A window disabled before its late acquisition does not acquire twice in a later early frame.
+    #[test]
+    fn a_skipped_deferred_acquisition_is_not_carried_into_an_early_frame() {
+        let mut test =
+            ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+        test.world.init_resource::<DeferSwapChainAcquisition>();
+        test.world.run_system_once(prepare_windows).unwrap();
+        test.world.entity_mut(test.window).insert(Disabled);
+        test.world
+            .run_system_once(acquire_deferred_swap_chains)
+            .unwrap();
+
+        test.world.entity_mut(test.window).remove::<Disabled>();
+        test.world.remove_resource::<DeferSwapChainAcquisition>();
+        assert_eq!(test.render_frame().acquisitions, [1, 1, 1]);
     }
 
     /// A camera that keeps its main texture still renders into it when the window has no texture.
