@@ -32,7 +32,7 @@ use alloc::sync::{Arc, Weak};
 use bevy_app::{App, Plugin};
 use bevy_color::{LinearRgba, Oklaba, Srgba};
 use bevy_derive::{Deref, DerefMut};
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity_disabling::DefaultQueryFilters, prelude::*};
 use bevy_extract_macros::ExtractComponent;
 use bevy_image::ToExtents;
 use bevy_math::{mat3, vec2, vec3, Mat3, Mat4, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
@@ -1373,7 +1373,7 @@ pub fn cleanup_view_targets_for_resize(
     mut commands: Commands,
     windows: Query<(MainEntity, &ExtractedWindow, Option<&SurfaceData>)>,
     cameras: Query<(Entity, &ExtractedCamera), With<ViewTarget>>,
-    mut view_targets: Query<&mut ViewTarget>,
+    render_device: Res<RenderDevice>,
 ) {
     for (entity, camera) in &cameras {
         if let Some(NormalizedRenderTarget::Window(window_ref)) = &camera.target
@@ -1388,13 +1388,25 @@ pub fn cleanup_view_targets_for_resize(
     }
 
     // A new queue depth leaves main textures valid, so only the swap chain views are released.
-    // This covers every view, as one may hold a view of a window its camera no longer targets.
+    // An undrawable window is not configured yet, so it must not release them every frame.
+    let max_texture_dimension_2d = render_device.limits().max_texture_dimension_2d;
     if windows.iter().any(|(_, window, surface)| {
-        surface.is_some_and(|surface| surface.frame_latency_changed(window))
+        window.is_drawable(max_texture_dimension_2d)
+            && surface.is_some_and(|surface| surface.frame_latency_changed(window))
     }) {
-        for mut view_target in &mut view_targets {
-            view_target.out_texture = None;
-        }
+        commands.queue(release_view_target_outputs);
+    }
+}
+
+/// Drops the output view of every [`ViewTarget`], as one may hold a view of a window its camera no
+/// longer targets. Lifts the default query filters, so no disabling component hides one.
+fn release_view_target_outputs(world: &mut World) {
+    let filters = world.remove_resource::<DefaultQueryFilters>();
+    for mut view_target in world.query::<&mut ViewTarget>().iter_mut(world) {
+        view_target.out_texture = None;
+    }
+    if let Some(filters) = filters {
+        world.insert_resource(filters);
     }
 }
 
