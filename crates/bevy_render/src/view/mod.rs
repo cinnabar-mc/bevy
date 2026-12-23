@@ -35,7 +35,7 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{entity_disabling::DefaultQueryFilters, prelude::*};
 use bevy_extract_macros::ExtractComponent;
 use bevy_image::ToExtents;
-use bevy_math::{mat3, vec2, vec3, Mat3, Mat4, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
+use bevy_math::{mat3, vec2, vec3, Mat3, Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::components::GlobalTransform;
@@ -790,6 +790,15 @@ pub struct ViewTarget {
     main_texture: Arc<AtomicUsize>,
     /// The final output attachment this view will present to, if available.
     out_texture: Option<OutputColorAttachment>,
+    /// Describes `out_texture` until its deferred swap chain texture is acquired.
+    deferred_output: Option<DeferredOutput>,
+}
+
+/// The size and view format of a swap chain texture that is acquired after preparation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DeferredOutput {
+    pub(crate) size: UVec2,
+    pub(crate) view_format: TextureFormat,
 }
 
 /// Contains [`OutputColorAttachment`] used for each target present on any view in the current
@@ -797,7 +806,12 @@ pub struct ViewTarget {
 /// the default output color attachment for a specific target can do so by adding a
 /// [`OutputColorAttachment`] to this resource before [`prepare_view_targets`] is called.
 #[derive(Resource, Default, Deref, DerefMut)]
-pub struct ViewTargetAttachments(HashMap<NormalizedRenderTarget, OutputColorAttachment>);
+pub struct ViewTargetAttachments {
+    #[deref]
+    attachments: HashMap<NormalizedRenderTarget, OutputColorAttachment>,
+    /// Targets whose attachment [`attach_deferred_outputs`] adds.
+    deferred: HashMap<NormalizedRenderTarget, DeferredOutput>,
+}
 
 pub struct PostProcessWrite<'a> {
     pub source: &'a TextureView,
@@ -996,6 +1010,9 @@ impl ViewTarget {
     }
 
     /// The final texture this view will render to.
+    ///
+    /// With [`DeferSwapChainAcquisition`](window::DeferSwapChainAcquisition), a window's texture
+    /// is only available from [`RenderSystems::Render`].
     #[inline]
     pub fn out_texture(&self) -> Option<&TextureView> {
         self.out_texture.as_ref().map(|t| &t.view)
@@ -1021,7 +1038,24 @@ impl ViewTarget {
     /// The format of the final texture this view will render to, if any.
     #[inline]
     pub fn out_texture_view_format(&self) -> Option<TextureFormat> {
-        self.out_texture.as_ref().map(|t| t.view_format)
+        match &self.out_texture {
+            Some(output) => Some(output.view_format),
+            None => self.deferred_output.map(|output| output.view_format),
+        }
+    }
+
+    /// The size of the texture behind [`Self::out_texture`], if any. This is the size of its mip 0,
+    /// also when the output view selects a smaller mip. Known while preparing, also when the
+    /// texture itself is acquired later.
+    #[inline]
+    pub fn out_texture_size(&self) -> Option<UVec2> {
+        match &self.out_texture {
+            Some(output) => {
+                let texture = output.view.texture();
+                Some(UVec2::new(texture.width(), texture.height()))
+            }
+            None => self.deferred_output.map(|output| output.size),
+        }
     }
 
     /// This will start a new "post process write", which assumes that the caller
@@ -1337,7 +1371,12 @@ pub fn prepare_view_attachments(
     cameras: Query<&ExtractedCamera>,
     mut view_target_attachments: ResMut<ViewTargetAttachments>,
     windows: Query<(MainEntity, &ExtractedWindow)>,
+    surfaces: Query<(MainEntity, &SurfaceData)>,
 ) {
+    let ViewTargetAttachments {
+        attachments,
+        deferred,
+    } = &mut *view_target_attachments;
     for camera in cameras.iter() {
         let Some(target) = &camera.target else {
             continue;
@@ -1347,7 +1386,7 @@ pub fn prepare_view_attachments(
             continue;
         }
 
-        match view_target_attachments.entry(target.clone()) {
+        match attachments.entry(target.clone()) {
             Entry::Occupied(_) => {}
             Entry::Vacant(entry) => {
                 let Some(attachment) = target
@@ -1356,6 +1395,13 @@ pub fn prepare_view_attachments(
                     .zip(target.get_texture_view_format(&windows, &images, &manual_texture_views))
                     .map(|(view, format)| OutputColorAttachment::new(view.clone(), format))
                 else {
+                    if let NormalizedRenderTarget::Window(window) = target
+                        && let Some((_, surface)) =
+                            surfaces.iter().find(|(e, _)| *e == window.entity())
+                        && let Some(output) = surface.deferred_output()
+                    {
+                        deferred.insert(target.clone(), output);
+                    }
                     continue;
                 };
                 entry.insert(attachment);
@@ -1367,6 +1413,46 @@ pub fn prepare_view_attachments(
 /// Clears the view target [`OutputColorAttachment`]s.
 pub fn clear_view_attachments(mut view_target_attachments: ResMut<ViewTargetAttachments>) {
     view_target_attachments.clear();
+    view_target_attachments.deferred.clear();
+}
+
+/// Gives views waiting for a deferred swap chain texture their output. A view whose window has no
+/// texture this frame loses its [`ViewTarget`], as in [`prepare_view_targets`].
+pub(crate) fn attach_deferred_outputs(
+    mut commands: Commands,
+    mut view_target_attachments: ResMut<ViewTargetAttachments>,
+    windows: Query<(MainEntity, &ExtractedWindow)>,
+    mut view_targets: Query<(Entity, &ExtractedCamera, &mut ViewTarget)>,
+) {
+    if view_target_attachments.deferred.is_empty() {
+        return;
+    }
+    let ViewTargetAttachments {
+        attachments,
+        deferred,
+    } = &mut *view_target_attachments;
+    for (target, output) in deferred.drain() {
+        if let NormalizedRenderTarget::Window(window) = &target
+            && let Some((_, window)) = windows.iter().find(|(e, _)| *e == window.entity())
+            && let Some(view) = &window.swap_chain_texture_view
+        {
+            attachments
+                .entry(target)
+                .or_insert_with(|| OutputColorAttachment::new(view.clone(), output.view_format));
+        }
+    }
+
+    for (entity, camera, mut view_target) in &mut view_targets {
+        if view_target.deferred_output.is_none() {
+            continue;
+        }
+        let output = camera.target.as_ref().and_then(|t| attachments.get(t));
+        if output.is_none() && !matches!(camera.clear_color, ClearColorConfig::None) {
+            commands.entity(entity).try_remove::<ViewTarget>();
+        }
+        view_target.out_texture = output.cloned();
+        view_target.deferred_output = None;
+    }
 }
 
 pub fn cleanup_view_targets_for_resize(
@@ -1464,10 +1550,17 @@ pub fn prepare_view_targets(
             .target
             .as_ref()
             .and_then(|target| view_target_attachments.get(target));
+        let deferred_output = match (&camera.target, out_attachment) {
+            (Some(target), None) => view_target_attachments.deferred.get(target).copied(),
+            _ => None,
+        };
 
         // If we have no output and the camera is set to clear, we can skip rendering
         // entirely.
-        if out_attachment.is_none() && !matches!(camera.clear_color, ClearColorConfig::None) {
+        if out_attachment.is_none()
+            && deferred_output.is_none()
+            && !matches!(camera.clear_color, ClearColorConfig::None)
+        {
             commands.entity(entity).try_remove::<ViewTarget>();
             continue;
         }
@@ -1565,6 +1658,7 @@ pub fn prepare_view_targets(
             main_textures,
             main_texture_format,
             out_texture: out_attachment.cloned(),
+            deferred_output,
         });
     }
 }

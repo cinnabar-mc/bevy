@@ -130,8 +130,18 @@ struct ScreenshotPreparedState {
 #[derive(Resource, Deref, DerefMut)]
 pub struct CapturedScreenshots(pub Arc<Mutex<Receiver<ScreenshotCaptured>>>);
 
+/// The render targets captured this frame, by the main-world entity of their [`Screenshot`].
 #[derive(Resource, Deref, DerefMut, Default)]
-struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
+pub struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
+
+impl RenderScreenshotTargets {
+    /// Whether a screenshot of `window`, a main-world entity, is captured this frame.
+    pub fn captures_window(&self, window: Entity) -> bool {
+        self.values().any(
+            |target| matches!(target, NormalizedRenderTarget::Window(w) if w.entity() == window),
+        )
+    }
+}
 
 #[derive(Resource, Deref, DerefMut, Default)]
 struct RenderScreenshotsPrepared(EntityHashMap<ScreenshotPreparedState>);
