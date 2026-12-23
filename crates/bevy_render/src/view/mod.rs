@@ -1373,6 +1373,7 @@ pub fn cleanup_view_targets_for_resize(
     mut commands: Commands,
     windows: Query<(MainEntity, &ExtractedWindow, Option<&SurfaceData>)>,
     cameras: Query<(Entity, &ExtractedCamera), With<ViewTarget>>,
+    mut view_targets: Query<&mut ViewTarget>,
 ) {
     for (entity, camera) in &cameras {
         if let Some(NormalizedRenderTarget::Window(window_ref)) = &camera.target
@@ -1383,6 +1384,16 @@ pub fn cleanup_view_targets_for_resize(
                 || surface.is_some_and(SurfaceData::needs_reconfiguration))
         {
             commands.entity(entity).remove::<ViewTarget>();
+        }
+    }
+
+    // A new queue depth leaves main textures valid, so only the swap chain views are released.
+    // This covers every view, as one may hold a view of a window its camera no longer targets.
+    if windows.iter().any(|(_, window, surface)| {
+        surface.is_some_and(|surface| surface.frame_latency_changed(window))
+    }) {
+        for mut view_target in &mut view_targets {
+            view_target.out_texture = None;
         }
     }
 }
