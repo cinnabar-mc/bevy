@@ -20,7 +20,7 @@ use crate::{
     render_resource::{
         BindGroup, DynamicUniformBuffer, ShaderType, Texture, TextureView, TextureViewId,
     },
-    renderer::{RenderDevice, RenderQueue},
+    renderer::{RenderAdapter, RenderDevice, RenderQueue},
     sync_world::MainEntity,
     texture::{
         CachedTexture, ColorAttachment, DepthStencilAttachment, GpuImage, ManualTextureViews,
@@ -44,8 +44,9 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use wgpu::{
-    BufferUsages, Color as WgpuColor, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
-    StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    BufferUsages, Color as WgpuColor, DownlevelFlags, RenderPassColorAttachment,
+    RenderPassDepthStencilAttachment, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages,
 };
 
 /// The matrix that converts from the RGB to the LMS color space.
@@ -1398,9 +1399,31 @@ fn main_texture_key(
     )
 }
 
+/// Returns the alternate sRGB or UNORM view format of a main texture. Empty where `wgpu` rejects
+/// view formats: without [`DownlevelFlags::VIEW_FORMATS`], and on transient attachments.
+fn main_texture_view_formats(
+    format: TextureFormat,
+    usage: TextureUsages,
+    downlevel_flags: DownlevelFlags,
+) -> &'static [TextureFormat] {
+    if !downlevel_flags.contains(DownlevelFlags::VIEW_FORMATS)
+        || usage.contains(TextureUsages::TRANSIENT_ATTACHMENT)
+    {
+        return &[];
+    }
+    match format {
+        TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
+        TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
+        TextureFormat::Bgra8UnormSrgb => &[TextureFormat::Bgra8Unorm],
+        TextureFormat::Rgba8UnormSrgb => &[TextureFormat::Rgba8Unorm],
+        _ => &[],
+    }
+}
+
 pub fn prepare_view_targets(
     mut commands: Commands,
     clear_color_global: Res<ClearColor>,
+    render_adapter: Res<RenderAdapter>,
     render_device: Res<RenderDevice>,
     mut texture_cache: ResMut<TextureCache>,
     cameras: Query<(
@@ -1416,6 +1439,7 @@ pub fn prepare_view_targets(
 ) {
     main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
 
+    let downlevel_flags = render_adapter.get_downlevel_capabilities().flags;
     let mut textures = <HashMap<_, _>>::default();
     for (entity, camera, view, texture_usage, msaa, resolved_space) in cameras.iter() {
         let Some(target_size) = camera.physical_target_size else {
@@ -1464,13 +1488,11 @@ pub fn prepare_view_targets(
                 dimension: TextureDimension::D2,
                 format: main_texture_format,
                 usage: texture_usage.0,
-                view_formats: match main_texture_format {
-                    TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
-                    TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
-                    TextureFormat::Bgra8UnormSrgb => &[TextureFormat::Bgra8Unorm],
-                    TextureFormat::Rgba8UnormSrgb => &[TextureFormat::Rgba8Unorm],
-                    _ => &[],
-                },
+                view_formats: main_texture_view_formats(
+                    main_texture_format,
+                    texture_usage.0,
+                    downlevel_flags,
+                ),
             };
             let a = texture_cache.get(
                 &render_device,
@@ -1532,5 +1554,178 @@ pub fn prepare_view_targets(
             main_texture_format,
             out_texture: out_attachment.cloned(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::create_dummy_renderer;
+    use bevy_ecs::schedule::ScheduleLabel;
+    use bevy_math::UVec2;
+    use bevy_utils::default;
+    use wgpu::TextureViewDescriptor;
+
+    const SRGB_TO_UNORM: [(TextureFormat, TextureFormat); 2] = [
+        (TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm),
+        (TextureFormat::Bgra8UnormSrgb, TextureFormat::Bgra8Unorm),
+    ];
+
+    const TRANSIENT: TextureUsages =
+        TextureUsages::RENDER_ATTACHMENT.union(TextureUsages::TRANSIENT_ATTACHMENT);
+
+    fn view_formats(format: TextureFormat) -> &'static [TextureFormat] {
+        main_texture_view_formats(
+            format,
+            CameraMainTextureUsages::default().0,
+            DownlevelFlags::all(),
+        )
+    }
+
+    /// Prepares the view target of one offscreen camera on the noop backend.
+    struct TestView {
+        world: World,
+        schedule: Schedule,
+        camera: Entity,
+    }
+
+    impl TestView {
+        fn new(target_format: TextureFormat, usages: TextureUsages, msaa: Msaa) -> Self {
+            let (_, adapter, device, _) = create_dummy_renderer();
+            let mut world = World::new();
+            world.insert_resource(adapter);
+            world.insert_resource(device);
+            world.init_resource::<ClearColor>();
+            world.init_resource::<TextureCache>();
+            world.init_resource::<ViewTargetAttachments>();
+            let camera = world
+                .spawn((
+                    ExtractedCamera {
+                        target: None,
+                        physical_viewport_size: None,
+                        physical_target_size: None,
+                        viewport: None,
+                        schedule: Render.intern(),
+                        order: 0,
+                        output_mode: default(),
+                        msaa_writeback: default(),
+                        // A camera without an output is only prepared if it does not clear.
+                        clear_color: ClearColorConfig::None,
+                        sorted_camera_index_for_target: 0,
+                        exposure: 1.0,
+                        hdr: false,
+                    },
+                    ExtractedView {
+                        retained_view_entity: RetainedViewEntity::new(
+                            Entity::PLACEHOLDER.into(),
+                            None,
+                            0,
+                        ),
+                        clip_from_view: default(),
+                        world_from_view: default(),
+                        clip_from_world: None,
+                        target_format,
+                        viewport: default(),
+                        color_grading: default(),
+                        invert_culling: false,
+                    },
+                    CameraMainTextureUsages(usages),
+                    msaa,
+                ))
+                .id();
+            let mut schedule = Schedule::default();
+            schedule.add_systems(prepare_view_targets);
+            Self {
+                world,
+                schedule,
+                camera,
+            }
+        }
+
+        /// Runs one frame at `size`. Panics if `wgpu` rejects a main texture.
+        fn prepare(&mut self, size: UVec2) -> &ViewTarget {
+            self.world.resource_mut::<TextureCache>().update();
+            self.world
+                .get_mut::<ExtractedCamera>(self.camera)
+                .unwrap()
+                .physical_target_size = Some(size);
+            self.schedule.run(&mut self.world);
+            self.world.get::<ViewTarget>(self.camera).unwrap()
+        }
+    }
+
+    /// sRGB main textures allow encoded views, and other formats keep the views they had.
+    #[test]
+    fn main_textures_allow_their_srgb_counterpart_as_a_view() {
+        for (srgb, unorm) in SRGB_TO_UNORM {
+            assert_eq!(view_formats(srgb), [unorm]);
+            assert_eq!(view_formats(unorm), [srgb]);
+        }
+        for format in [
+            TextureFormat::Rgba16Float,
+            TextureFormat::Rgba32Float,
+            TextureFormat::Rg11b10Ufloat,
+            TextureFormat::Rgb10a2Unorm,
+        ] {
+            assert!(view_formats(format).is_empty(), "{format:?}");
+        }
+    }
+
+    /// Adapters without view format support, such as WebGL2, reject textures that list any.
+    #[test]
+    fn main_textures_list_no_view_formats_on_unsupported_adapters() {
+        let unsupported = DownlevelFlags::all().difference(DownlevelFlags::VIEW_FORMATS);
+        for format in SRGB_TO_UNORM.into_iter().flat_map(|(a, b)| [a, b]) {
+            let usage = CameraMainTextureUsages::default().0;
+            assert!(
+                main_texture_view_formats(format, usage, unsupported).is_empty(),
+                "{format:?}"
+            );
+        }
+    }
+
+    /// `wgpu` rejects transient attachments that list view formats.
+    #[test]
+    fn transient_main_textures_are_created_without_view_formats() {
+        for format in SRGB_TO_UNORM.into_iter().flat_map(|(a, b)| [a, b]) {
+            assert!(
+                main_texture_view_formats(format, TRANSIENT, DownlevelFlags::all()).is_empty(),
+                "{format:?}"
+            );
+            let mut view = TestView::new(format, TRANSIENT, Msaa::Off);
+            let target = view.prepare(UVec2::new(4, 4));
+            assert!(target.main_texture().usage().contains(TRANSIENT));
+        }
+    }
+
+    /// Both main textures and the sampled one accept encoded views, before and after a post
+    /// process swap and a resize.
+    #[test]
+    fn srgb_main_textures_accept_encoded_views_across_swaps_and_resizes() {
+        for (srgb, unorm) in SRGB_TO_UNORM {
+            let encoded = TextureViewDescriptor {
+                format: Some(unorm),
+                ..default()
+            };
+            let usages = CameraMainTextureUsages::default().0;
+            let mut view = TestView::new(srgb, usages, Msaa::Sample4);
+            for size in [UVec2::new(4, 4), UVec2::new(8, 2)] {
+                let target = view.prepare(size);
+                assert_eq!(target.main_texture_format(), srgb);
+                target.sampled_main_texture().unwrap().create_view(&encoded);
+
+                let first = target.main_texture().id();
+                target.main_texture().create_view(&encoded);
+                let write = target.post_process_write();
+                assert_eq!(write.source_texture.id(), first);
+                assert_eq!(write.destination_texture.id(), target.main_texture().id());
+                assert_ne!(target.main_texture().id(), first);
+
+                let current = target.main_texture();
+                current.create_view(&encoded);
+                assert_eq!(current.format(), srgb);
+                assert_eq!(current.size(), size.to_extents());
+            }
+        }
     }
 }
