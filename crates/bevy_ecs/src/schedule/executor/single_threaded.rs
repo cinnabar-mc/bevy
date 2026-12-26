@@ -26,9 +26,10 @@ use super::__rust_begin_short_backtrace;
 
 /// Runs systems one at a time on the calling thread.
 ///
-/// With a multithreaded task pool and a `MainThreadExecutor` resource, non-send
-/// systems, their deferred buffers and non-send conditions run on its owner.
-/// The owner must tick the executor while another thread runs the schedule.
+/// With a multithreaded task pool and a `MainThreadExecutor`, its owner runs
+/// non-exclusive non-send systems, their buffers and non-send conditions.
+/// Exclusive systems stay on the caller. The owner must tick the executor
+/// while another thread runs a schedule that needs it.
 #[derive(Default)]
 pub struct SingleThreadedExecutor {
     /// System sets whose conditions have been evaluated.
@@ -54,10 +55,10 @@ pub struct SingleThreadedExecutor {
     /// which would scan a bitset sized to every set in the schedule and find nothing.
     in_conditioned_sets: FixedBitSet,
     #[cfg(feature = "std")]
-    non_send_systems: FixedBitSet,
-    /// Includes conditions, even when all the systems are sendable.
+    main_thread_systems: FixedBitSet,
+    /// A condition can require the owner even when all systems run inline.
     #[cfg(feature = "std")]
-    has_non_send: bool,
+    needs_main_thread: bool,
     /// Setting when true applies deferred system buffers after all systems have run
     apply_final_deferred: bool,
 }
@@ -92,14 +93,17 @@ impl SystemExecutor for SingleThreadedExecutor {
 
         #[cfg(feature = "std")]
         if bevy_tasks::cfg::multi_threaded!() {
-            self.non_send_systems = FixedBitSet::with_capacity(sys_count);
+            self.main_thread_systems = FixedBitSet::with_capacity(sys_count);
             for (index, system) in schedule.systems.iter().enumerate() {
-                // ApplyDeferred is itself non-send, but only the buffered systems run.
-                if !self.sync_points.contains(index) && !system.system.is_send() {
-                    self.non_send_systems.insert(index);
+                // Like MultiThreadedExecutor, keep exclusive systems on the schedule's thread.
+                if !self.sync_points.contains(index)
+                    && !system.access.is_exclusive()
+                    && !system.system.is_send()
+                {
+                    self.main_thread_systems.insert(index);
                 }
             }
-            self.has_non_send = !self.non_send_systems.is_clear()
+            self.needs_main_thread = !self.main_thread_systems.is_clear()
                 || schedule
                     .system_conditions
                     .iter()
@@ -255,9 +259,9 @@ impl SingleThreadedExecutor {
             sync_points: FixedBitSet::new(),
             in_conditioned_sets: FixedBitSet::new(),
             #[cfg(feature = "std")]
-            non_send_systems: FixedBitSet::new(),
+            main_thread_systems: FixedBitSet::new(),
             #[cfg(feature = "std")]
-            has_non_send: false,
+            needs_main_thread: false,
             apply_final_deferred: true,
         }
     }
@@ -265,7 +269,7 @@ impl SingleThreadedExecutor {
     /// Take one snapshot for the run, even if a system replaces the resource.
     #[cfg(feature = "std")]
     fn main_thread_executor(&self, world: &World) -> Option<MainThreadExecutor> {
-        if !self.has_non_send {
+        if !self.needs_main_thread {
             return None;
         }
         let main = world.get_resource::<MainThreadExecutor>()?;
@@ -291,7 +295,7 @@ impl SingleThreadedExecutor {
         let main = context
             .main_thread
             .as_ref()
-            .filter(|_| self.non_send_systems.contains(index));
+            .filter(|_| self.main_thread_systems.contains(index));
         dispatch(main, || {
             handle_unwind(f, system, context.error_handler, error_message);
         });
@@ -744,7 +748,28 @@ mod dispatch_tests {
     }
 
     #[test]
-    fn only_non_send_systems_and_their_buffers_move_to_the_owner() {
+    fn exclusive_systems_stay_on_the_caller_after_main_thread_work() {
+        let owner = thread::current().id();
+        let mut world = World::new();
+        world.init_resource::<Log>();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                record,
+                |_: NonSendMarker, log: ResMut<Log>| record(log),
+                |world: &mut World| {
+                    world.resource_mut::<Log>().0.push(thread::current().id());
+                },
+            )
+                .chain(),
+        );
+
+        let worker = run_on_worker(&mut world, &mut schedule, 2);
+        assert_eq!(world.resource::<Log>().0, [worker, owner, worker].repeat(2));
+    }
+
+    #[test]
+    fn deferred_buffers_follow_their_systems_to_the_owner_or_caller() {
         let owner = thread::current().id();
         let mut world = World::new();
         world.init_resource::<Log>();

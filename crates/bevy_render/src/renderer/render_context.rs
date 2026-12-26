@@ -887,7 +887,6 @@ mod tests {
         let main = thread::current().id();
         let executor = MainThreadExecutor::new();
         world.insert_resource(executor.clone());
-        let mut schedule = schedule(Outer, true);
         let render = move |context: RenderContext| {
             assert_ne!(thread::current().id(), main);
             encode(context);
@@ -896,7 +895,12 @@ mod tests {
             assert_eq!(thread::current().id(), main);
             encode(context);
         };
-        schedule.add_systems((render, surface, render).chain());
+        // Like render_system, the exclusive graph driver must stay on the render thread.
+        let mut inner = schedule(Inner, true);
+        inner.add_systems(render);
+        world.add_schedule(inner);
+        let mut schedule = schedule(Outer, true);
+        schedule.add_systems((render, surface, run_inner).chain());
 
         thread::scope(|scope| {
             let worker = scope.spawn(|| schedule.run(&mut world));
