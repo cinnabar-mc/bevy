@@ -95,7 +95,7 @@ fn deferred_acquisition_systems() -> ScheduleConfigs<ScheduleSystem> {
 }
 
 /// Opts the render world into acquiring swap chain textures after [`RenderSystems::Prepare`]
-/// instead of in [`RenderSystems::PrepareViews`], so preparing and queueing the frame overlap the
+/// instead of in [`RenderSystems::PrepareViews`], so preparing and queuing the frame overlap the
 /// wait for a free texture.
 ///
 /// Until [`acquire_deferred_swap_chains`] runs, a [`ViewTarget`](super::ViewTarget) that outputs

@@ -1036,7 +1036,7 @@ impl ViewTarget {
 
     /// The final texture this view will render to.
     ///
-    /// With [`DeferSwapChainAcquisition`](window::DeferSwapChainAcquisition), a window's texture
+    /// With [`DeferSwapChainAcquisition`], a window's texture
     /// is only available from [`RenderSystems::Render`].
     #[inline]
     pub fn out_texture(&self) -> Option<&TextureView> {
