@@ -1,11 +1,16 @@
+mod frame_submission;
+mod frame_tail;
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
 mod render_context;
 mod render_device;
 mod wgpu_wrapper;
 
+pub use frame_submission::{frame_tail_submission, FrameSubmission, SubmitInFrameTail};
+pub use frame_tail::{run_frame_tail, FrameTailOnRenderThread, RenderFrameTail};
 pub use render_context::{
-    CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
+    run_render_schedule, CurrentView, FlushCommands, PendingCommandBuffers, RenderContext,
+    RenderContextState, SerialRenderExecutor, ViewQuery,
 };
 pub use render_device::*;
 
@@ -44,12 +49,16 @@ use wgpu::{
 ///             Core3d (Schedule)
 ///             CUSTOM_PIPELINE (Schedule)
 /// ```
+///
+/// The schedule runs on a [`SerialRenderExecutor`], so its render systems share the frame's
+/// command encoder.
 #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct RenderGraph;
 
 impl RenderGraph {
     pub fn base_schedule() -> Schedule {
         let mut schedule = Schedule::new(Self);
+        schedule.set_executor(SerialRenderExecutor::new());
         schedule.configure_sets(
             (
                 RenderGraphSystems::Begin,
@@ -77,8 +86,11 @@ pub enum RenderGraphSystems {
 }
 
 /// The main render system that drives the rendering process. This system runs the [`RenderGraph`]
-/// schedule, runs any finalization commands like screenshot captures and GPU readbacks, and
-/// calls present on swap chains that need to be presented.
+/// schedule, submits any command buffers still pending after it, and calls present on swap chains
+/// that need to be presented.
+///
+/// Screenshot captures and GPU readbacks are encoded inside the graph by
+/// [`encode_screenshot_and_readback_commands`], so they reach the GPU in the graph's submission.
 pub fn render_system(
     world: &mut World,
     present_state: &mut SystemState<(
@@ -86,35 +98,30 @@ pub fn render_system(
         Query<(MainEntity, &mut ExtractedWindow)>,
         Res<RenderQueue>,
     )>,
-    screenshot_state: &mut SystemState<SubmitScreenshotCommandsState>,
 ) {
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
     world.run_schedule(RenderGraph);
 
-    let submitted = world
+    // The graph submits its pending command buffers in `RenderGraphSystems::Submit`. Work recorded
+    // after that submission, or by a graph without a submitting system, must still reach the GPU
+    // before presentation.
+    if !world.resource::<PendingCommandBuffers>().is_empty() {
+        let render_queue = world.resource::<RenderQueue>().clone();
+        let tail_submission = frame_tail_submission(world);
+        let mut pending = world.resource_mut::<PendingCommandBuffers>();
+        match tail_submission {
+            Some((tail, submission)) => pending.submit_in_tail(&render_queue, &tail, &submission),
+            None => pending.submit(&render_queue),
+        }
+    }
+
+    // Even a headless frame needs a submit to flush queued writes and poll map callbacks.
+    if !world
         .resource_mut::<PendingCommandBuffers>()
-        .take_finished_any();
-
-    // Most frames have no screenshot or readback to copy, so skip the extra encoder and submit.
-    if crate::view::screenshot::has_screenshot_targets(world)
-        || crate::gpu_readback::has_requested_readbacks(world)
+        .take_finished_any()
     {
-        let render_device = world.resource::<RenderDevice>();
-        let render_queue = world.resource::<RenderQueue>();
-
-        let mut encoder =
-            render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-
-        crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, &mut encoder);
-        crate::gpu_readback::submit_readback_commands(world, &mut encoder);
-
-        render_queue.submit([encoder.finish()]);
-    } else if !submitted {
-        // A submit also hands the buffer writes queued since the last one to the GPU and polls the
-        // device, which runs the callbacks of mapped buffers. A frame that submitted nothing else,
-        // such as a headless one without a camera, still needs both.
         world.resource::<RenderQueue>().submit([]);
     }
 
@@ -122,6 +129,13 @@ pub fn render_system(
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
 
+        // A render thread that runs the frame tail presents after handing the render app back, so
+        // the next extraction does not wait for presentation; the next frame acquires its swap
+        // chain textures on that thread after the tail.
+        let tail = world
+            .contains_resource::<FrameTailOnRenderThread>()
+            .then(|| world.get_resource::<RenderFrameTail>().cloned())
+            .flatten();
         if let Ok((views, mut windows, render_queue)) = present_state.get_mut(world) {
             for (window_entity, mut window) in &mut windows {
                 let view_needs_present = views.iter().any(|(view_target, camera)| {
@@ -132,8 +146,13 @@ pub fn render_system(
                 });
 
                 if view_needs_present || window.needs_initial_present {
-                    window.present(&render_queue);
-                    window.needs_initial_present = false;
+                    match &tail {
+                        Some(tail) => window.present_with(|frame| {
+                            let queue = render_queue.clone();
+                            tail.defer(move || frame.present(&queue));
+                        }),
+                        None => window.present(&render_queue),
+                    }
                 }
             }
         }
@@ -147,6 +166,33 @@ pub fn render_system(
     }
 
     crate::view::screenshot::collect_screenshots(world);
+}
+
+/// Encodes this frame's screenshot captures and GPU readback copies into the frame encoder after
+/// every command already pending, so they are submitted with the render graph's commands.
+///
+/// Runs in [`RenderGraphSystems::Submit`], after the graph's writes to the views, render targets
+/// and swap chains it copies from and before the pending command buffers are submitted. Frames
+/// without screenshots or readbacks encode nothing.
+pub fn encode_screenshot_and_readback_commands(
+    world: &mut World,
+    screenshot_state: &mut SystemState<SubmitScreenshotCommandsState>,
+) {
+    let screenshots = crate::view::screenshot::has_screenshot_commands(world);
+    let readbacks = crate::gpu_readback::has_readback_commands(world);
+    if !screenshots && !readbacks {
+        return;
+    }
+
+    world.resource_scope(|world, mut pending: Mut<PendingCommandBuffers>| {
+        let encoder = pending.command_encoder(world.resource::<RenderDevice>());
+        if screenshots {
+            crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, encoder);
+        }
+        if readbacks {
+            crate::gpu_readback::submit_readback_commands(world, encoder);
+        }
+    });
 }
 
 wgpu_wrapper! {
