@@ -1,5 +1,10 @@
-use core::marker::PhantomData;
-use std::thread::{self, ThreadId};
+use alloc::sync::Arc;
+use core::{marker::PhantomData, mem::DropGuard, panic::AssertUnwindSafe};
+use std::{
+    panic::{catch_unwind, resume_unwind},
+    sync::{Mutex, PoisonError},
+    thread::{self, ThreadId},
+};
 
 use crate::executor::Executor;
 use async_task::Task;
@@ -69,6 +74,44 @@ impl<'task> ThreadExecutor<'task> {
         self.executor.spawn(future)
     }
 
+    /// Runs a borrowed closure on the owner thread and returns its result or resumes its panic.
+    ///
+    /// Calls from the owner run inline. Other callers block until the owner ticks this executor.
+    pub fn run_blocking<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
+        if self.ticker().is_some() {
+            return f();
+        }
+
+        type Job<'a> = Arc<Mutex<Option<&'a mut (dyn FnMut() + Send)>>>;
+        let mut result = None;
+        let mut f = Some(f);
+        let mut run = || result = Some(catch_unwind(AssertUnwindSafe(f.take().unwrap())));
+        let job: Job<'_> = Arc::new(Mutex::new(Some(&mut run)));
+        let guard = DropGuard::new(job.clone(), |job| {
+            job.lock().unwrap_or_else(PoisonError::into_inner).take();
+        });
+
+        #[expect(
+            unsafe_code,
+            reason = "The guard bounds access to the borrowed closure."
+        )]
+        // SAFETY: The task holds the lock for the entire call. Before the borrowed stack
+        // frame can go away, even if spawn or block_on unwinds, the guard takes that lock
+        // and either revokes the pending call or waits for the running call to finish.
+        let job: Job<'task> = unsafe { core::mem::transmute(job) };
+        crate::block_on(self.spawn(async move {
+            let mut slot = job.lock().unwrap();
+            if let Some(run) = slot.take() {
+                run();
+            }
+        }));
+        drop(guard);
+        match result.unwrap() {
+            Ok(value) => value,
+            Err(payload) => resume_unwind(payload),
+        }
+    }
+
     /// Gets the [`ThreadExecutorTicker`] for this executor.
     /// Use this to tick the executor.
     /// It only returns the ticker if it's on the thread the executor was created on
@@ -115,7 +158,63 @@ impl<'task, 'ticker> ThreadExecutorTicker<'task, 'ticker> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::sync::Arc;
+
+    #[test]
+    fn run_blocking_borrows_the_callers_stack_and_forwards_panics() {
+        let executor = ThreadExecutor::new();
+        let owner = thread::current().id();
+        let mut value = 0;
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let borrowed = executor.run_blocking(|| {
+                    assert_eq!(thread::current().id(), owner);
+                    executor.run_blocking(|| &mut value)
+                });
+                *borrowed += 1;
+                let panic = catch_unwind(|| executor.run_blocking(|| panic!("owner panic")));
+                assert_eq!(
+                    panic.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"owner panic")
+                );
+            });
+            let ticker = executor.ticker().unwrap();
+            while !worker.is_finished() {
+                if !ticker.try_tick() {
+                    thread::yield_now();
+                }
+            }
+        });
+        assert_eq!(value, 1);
+    }
+
+    #[test]
+    fn a_panicking_waker_cannot_leave_a_borrowed_call_queued() {
+        use alloc::task::Wake;
+        use core::{pin::pin, task::Context};
+
+        struct PanicOnWake;
+        impl Wake for PanicOnWake {
+            fn wake(self: Arc<Self>) {
+                panic!("interrupted spawn");
+            }
+        }
+
+        let executor = ThreadExecutor::new();
+        let ticker = executor.ticker().unwrap();
+        let mut tick = pin!(ticker.tick());
+        let waker = Arc::new(PanicOnWake).into();
+        assert!(tick
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        let mut called = false;
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| executor.run_blocking(|| called = true));
+            assert!(worker.join().is_err());
+        });
+        ticker.try_tick();
+        assert!(!called);
+    }
 
     #[test]
     fn test_ticker() {

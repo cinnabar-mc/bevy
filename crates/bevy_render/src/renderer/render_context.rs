@@ -402,9 +402,8 @@ where
     }
 }
 
-/// Runs a render schedule's systems one at a time in topological order on the calling thread,
-/// letting their [`RenderContext`]s record into the frame's shared command encoder instead of
-/// creating one encoder each.
+/// Runs a render schedule one system at a time, letting [`RenderContext`]s share a frame encoder.
+/// [`SingleThreadedExecutor`] waits for any main-thread work before the next system can borrow it.
 ///
 /// [`super::RenderGraph`] and the core 2D and 3D camera schedules use this executor. Render systems
 /// of schedules with another executor record into their own encoders, so they can record in
@@ -874,6 +873,40 @@ mod tests {
         let mut schedule = schedule(Outer, true);
         schedule.add_systems((encode, encode, encode).chain());
         schedule.run(&mut world);
+        assert_eq!(entries(&mut world), "F");
+        assert_eq!(submit(&mut world), 1);
+    }
+
+    #[cfg(all(feature = "multi_threaded", not(target_family = "wasm")))]
+    #[test]
+    fn serial_render_systems_share_the_frame_encoder_across_main_thread_dispatch() {
+        use bevy_ecs::{schedule::MainThreadExecutor, system::NonSendMarker};
+        use std::thread;
+
+        let mut world = world();
+        let main = thread::current().id();
+        let executor = MainThreadExecutor::new();
+        world.insert_resource(executor.clone());
+        let mut schedule = schedule(Outer, true);
+        let render = move |context: RenderContext| {
+            assert_ne!(thread::current().id(), main);
+            encode(context);
+        };
+        let surface = move |_: NonSendMarker, context: RenderContext| {
+            assert_eq!(thread::current().id(), main);
+            encode(context);
+        };
+        schedule.add_systems((render, surface, render).chain());
+
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| schedule.run(&mut world));
+            let ticker = executor.0.ticker().unwrap();
+            while !worker.is_finished() {
+                if !ticker.try_tick() {
+                    thread::yield_now();
+                }
+            }
+        });
         assert_eq!(entries(&mut world), "F");
         assert_eq!(submit(&mut world), 1);
     }

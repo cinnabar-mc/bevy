@@ -9,7 +9,7 @@ use alloc::string::ToString as _;
 use tracing::info_span;
 
 #[cfg(feature = "std")]
-use crate::{error::BevyError, system::BoxedSystem};
+use crate::{error::BevyError, schedule::MainThreadExecutor, system::BoxedSystem};
 use crate::{
     error::{ErrorContext, ErrorHandler},
     schedule::{
@@ -24,10 +24,11 @@ use crate::{change_detection::DetectChanges, HotPatchChanges};
 
 use super::__rust_begin_short_backtrace;
 
-/// Runs the schedule using a single thread.
+/// Runs systems one at a time on the calling thread.
 ///
-/// Useful if you're dealing with a single-threaded environment, saving your threads for
-/// other things, or just trying minimize overhead.
+/// With a multithreaded task pool and a `MainThreadExecutor` resource, non-send
+/// systems, their deferred buffers and non-send conditions run on its owner.
+/// The owner must tick the executor while another thread runs the schedule.
 #[derive(Default)]
 pub struct SingleThreadedExecutor {
     /// System sets whose conditions have been evaluated.
@@ -52,6 +53,11 @@ pub struct SingleThreadedExecutor {
     /// Systems in at least one set with conditions. The others skip the walk over their sets,
     /// which would scan a bitset sized to every set in the schedule and find nothing.
     in_conditioned_sets: FixedBitSet,
+    #[cfg(feature = "std")]
+    non_send_systems: FixedBitSet,
+    /// Includes conditions, even when all the systems are sendable.
+    #[cfg(feature = "std")]
+    has_non_send: bool,
     /// Setting when true applies deferred system buffers after all systems have run
     apply_final_deferred: bool,
 }
@@ -83,6 +89,24 @@ impl SystemExecutor for SingleThreadedExecutor {
             self.sync_points
                 .set(index, is_apply_deferred(&*system.system));
         }
+
+        #[cfg(feature = "std")]
+        if bevy_tasks::cfg::multi_threaded!() {
+            self.non_send_systems = FixedBitSet::with_capacity(sys_count);
+            for (index, system) in schedule.systems.iter().enumerate() {
+                // ApplyDeferred is itself non-send, but only the buffered systems run.
+                if !self.sync_points.contains(index) && !system.system.is_send() {
+                    self.non_send_systems.insert(index);
+                }
+            }
+            self.has_non_send = !self.non_send_systems.is_clear()
+                || schedule
+                    .system_conditions
+                    .iter()
+                    .chain(&schedule.set_conditions)
+                    .flatten()
+                    .any(|c| !c.condition.is_send());
+        }
     }
 
     fn run(
@@ -106,6 +130,11 @@ impl SystemExecutor for SingleThreadedExecutor {
             .map(|r| r.last_changed())
             .unwrap_or_default();
 
+        let context = RunContext {
+            error_handler,
+            #[cfg(feature = "std")]
+            main_thread: self.main_thread_executor(world),
+        };
         for system_index in 0..schedule.systems.len() {
             let system = &mut schedule.systems[system_index].system;
 
@@ -128,7 +157,7 @@ impl SystemExecutor for SingleThreadedExecutor {
                 let set_conditions_met = evaluate_and_fold_conditions(
                     &mut schedule.set_conditions[set_idx],
                     world,
-                    error_handler,
+                    &context,
                     system,
                     true,
                 );
@@ -146,7 +175,7 @@ impl SystemExecutor for SingleThreadedExecutor {
             let system_conditions_met = evaluate_and_fold_conditions(
                 &mut schedule.system_conditions[system_index],
                 world,
-                error_handler,
+                &context,
                 system,
                 false,
             );
@@ -169,7 +198,7 @@ impl SystemExecutor for SingleThreadedExecutor {
             }
 
             if self.sync_points.contains(system_index) {
-                self.apply_deferred(schedule, world, error_handler);
+                self.apply_deferred(schedule, world, &context);
                 continue;
             }
 
@@ -188,9 +217,7 @@ impl SystemExecutor for SingleThreadedExecutor {
             };
 
             #[cfg(feature = "std")]
-            {
-                handle_unwind(f, system, error_handler, "System panicked");
-            }
+            self.run_system(&context, system_index, system, "System panicked", f);
 
             #[cfg(not(feature = "std"))]
             {
@@ -204,7 +231,7 @@ impl SystemExecutor for SingleThreadedExecutor {
         }
 
         if self.apply_final_deferred {
-            self.apply_deferred(schedule, world, error_handler);
+            self.apply_deferred(schedule, world, &context);
         }
         self.evaluated_sets.clear();
         self.completed_systems.clear();
@@ -227,15 +254,54 @@ impl SingleThreadedExecutor {
             deferred_systems: FixedBitSet::new(),
             sync_points: FixedBitSet::new(),
             in_conditioned_sets: FixedBitSet::new(),
+            #[cfg(feature = "std")]
+            non_send_systems: FixedBitSet::new(),
+            #[cfg(feature = "std")]
+            has_non_send: false,
             apply_final_deferred: true,
         }
+    }
+
+    /// Take one snapshot for the run, even if a system replaces the resource.
+    #[cfg(feature = "std")]
+    fn main_thread_executor(&self, world: &World) -> Option<MainThreadExecutor> {
+        if !self.has_non_send {
+            return None;
+        }
+        let main = world.get_resource::<MainThreadExecutor>()?;
+        bevy_tasks::cfg::multi_threaded! {
+            if main.0.ticker().is_some() {
+                return None;
+            }
+        }
+        Some(main.clone())
+    }
+
+    /// Both execution and buffer application follow the system's thread affinity.
+    #[cfg(feature = "std")]
+    #[inline]
+    fn run_system(
+        &self,
+        context: &RunContext,
+        index: usize,
+        system: &mut BoxedSystem,
+        error_message: &str,
+        f: impl FnOnce(&mut BoxedSystem) + Send,
+    ) {
+        let main = context
+            .main_thread
+            .as_ref()
+            .filter(|_| self.non_send_systems.contains(index));
+        dispatch(main, || {
+            handle_unwind(f, system, context.error_handler, error_message);
+        });
     }
 
     fn apply_deferred(
         &mut self,
         schedule: &mut SystemSchedule,
         world: &mut World,
-        error_handler: ErrorHandler,
+        context: &RunContext,
     ) {
         #[cfg(feature = "trace")]
         let _span = info_span!("apply_deferred").entered();
@@ -245,31 +311,49 @@ impl SingleThreadedExecutor {
             #[cfg(not(feature = "std"))]
             {
                 system.apply_deferred(world);
-                let _ = error_handler;
+                let _ = context;
             }
 
             #[cfg(feature = "std")]
-            {
-                handle_unwind(
-                    |system| system.apply_deferred(world),
-                    system,
-                    error_handler,
-                    "Encountered a panic while applying system buffers",
-                );
-            }
+            self.run_system(
+                context,
+                system_index,
+                system,
+                "Encountered a panic while applying system buffers",
+                |system| system.apply_deferred(world),
+            );
         }
 
         self.unapplied_systems.clear();
     }
 }
 
+struct RunContext {
+    error_handler: ErrorHandler,
+    #[cfg(feature = "std")]
+    main_thread: Option<MainThreadExecutor>,
+}
+
+/// Only a non-send call from a different thread has a destination executor.
+#[cfg(feature = "std")]
+#[inline]
+fn dispatch<T: Send>(_main: Option<&MainThreadExecutor>, f: impl FnOnce() -> T + Send) -> T {
+    bevy_tasks::cfg::multi_threaded! {
+        if let Some(main) = _main {
+            return main.0.run_blocking(f);
+        }
+    }
+    f()
+}
+
 fn evaluate_and_fold_conditions(
     conditions: &mut [ConditionWithAccess],
     world: &mut World,
-    error_handler: ErrorHandler,
+    context: &RunContext,
     for_system: &ScheduleSystem,
     on_set: bool,
 ) -> bool {
+    let error_handler = context.error_handler;
     #[cfg(feature = "hotpatching")]
     let hotpatch_tick = world
         .get_resource_ref::<HotPatchChanges>()
@@ -311,8 +395,15 @@ fn evaluate_and_fold_conditions(
                 f(condition)
             };
             #[cfg(feature = "std")]
-            let result =
-                handle_unwind_in_run_condition(f, condition, for_system, on_set, error_handler);
+            let result = {
+                let main = context
+                    .main_thread
+                    .as_ref()
+                    .filter(|_| !condition.is_send());
+                dispatch(main, || {
+                    handle_unwind_in_run_condition(f, condition, for_system, on_set, error_handler)
+                })
+            };
             result
         })
         .fold(true, |acc, res| acc && res)
@@ -590,5 +681,184 @@ mod tests {
 
     fn lazy_spawn_after(spawner: LazySpawner) {
         lazy_spawn(spawner);
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "std",
+    feature = "multi_threaded",
+    not(target_family = "wasm")
+))]
+mod dispatch_tests {
+    use super::*;
+    use crate::{
+        error::FallbackErrorHandler,
+        prelude::*,
+        schedule::{ApplyDeferred, MainThreadExecutor},
+        system::NonSendMarker,
+    };
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+    use std::{
+        sync::{mpsc, Mutex},
+        thread::{self, ThreadId},
+        time::Duration,
+    };
+
+    /// Pumps the owner executor until the worker gives back the world.
+    fn run_on_worker(world: &mut World, schedule: &mut Schedule, frames: usize) -> ThreadId {
+        let executor = MainThreadExecutor::new();
+        world.insert_resource(executor.clone());
+        let ticker = executor.0.ticker().unwrap();
+        schedule.set_executor(SingleThreadedExecutor::new());
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                for _ in 0..frames {
+                    schedule.run(world);
+                }
+                thread::current().id()
+            });
+            while !worker.is_finished() {
+                if !ticker.try_tick() {
+                    thread::yield_now();
+                }
+            }
+            worker.join().unwrap()
+        })
+    }
+
+    #[derive(Resource, Default)]
+    struct Log(Vec<ThreadId>);
+
+    /// Record the system's thread in execution order.
+    fn record(mut log: ResMut<Log>) {
+        log.0.push(thread::current().id());
+    }
+
+    /// Record the thread that actually applies the buffer.
+    fn queue_record(mut commands: Commands) {
+        commands.queue(|world: &mut World| {
+            world.resource_mut::<Log>().0.push(thread::current().id());
+        });
+    }
+
+    #[test]
+    fn only_non_send_systems_and_their_buffers_move_to_the_owner() {
+        let owner = thread::current().id();
+        let mut world = World::new();
+        world.init_resource::<Log>();
+        world.insert_non_send(0u32);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                record,
+                |mut count: NonSendMut<u32>, log: ResMut<Log>, commands: Commands| {
+                    *count += 1;
+                    record(log);
+                    queue_record(commands);
+                },
+                queue_record,
+                ApplyDeferred,
+                record,
+                |_: NonSendMarker, commands: Commands| queue_record(commands),
+            )
+                .chain_ignore_deferred(),
+        );
+
+        let worker = run_on_worker(&mut world, &mut schedule, 2);
+        assert_eq!(*world.non_send::<u32>(), 2);
+        let frame = [worker, owner, owner, worker, worker, owner];
+        assert_eq!(world.resource::<Log>().0, frame.repeat(2));
+    }
+
+    #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+    struct Gated;
+
+    #[test]
+    fn non_send_conditions_alone_require_dispatch() {
+        let owner = thread::current().id();
+        for on_set in [false, true] {
+            let mut world = World::new();
+            world.init_resource::<Log>();
+            world.insert_non_send(Cell::new(0u32));
+            let mut schedule = Schedule::default();
+            let gate = |count: NonSend<Cell<u32>>| {
+                count.set(count.get() + 1);
+                count.get() == 1
+            };
+            let send_condition = move || {
+                assert_ne!(thread::current().id(), owner);
+                true
+            };
+            if on_set {
+                schedule.configure_sets(Gated.run_if(gate).run_if(send_condition));
+                schedule.add_systems((record, record).in_set(Gated));
+            } else {
+                schedule.add_systems(record.run_if(gate).run_if(send_condition));
+            }
+
+            let worker = run_on_worker(&mut world, &mut schedule, 2);
+            assert_eq!(world.non_send::<Cell<u32>>().get(), 2);
+            let expected_runs = if on_set { 2 } else { 1 };
+            assert_eq!(
+                world.resource::<Log>().0,
+                alloc::vec![worker; expected_runs]
+            );
+        }
+    }
+
+    #[test]
+    fn owner_runs_inline_without_ticking() {
+        let (done, receiver) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            let mut world = World::new();
+            world.init_resource::<Log>();
+            let mut schedule = Schedule::default();
+            schedule.set_executor(SingleThreadedExecutor::new());
+            schedule.add_systems((record, |_: NonSendMarker, log: ResMut<Log>| record(log)));
+            schedule.run(&mut world);
+            world.insert_resource(MainThreadExecutor::new());
+            schedule.run(&mut world);
+            assert_eq!(world.resource::<Log>().0, [thread::current().id(); 4]);
+            done.send(()).unwrap();
+        });
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        owner.join().unwrap();
+    }
+
+    #[test]
+    fn dispatched_panic_reaches_the_handler_before_the_next_system() {
+        static PANIC_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
+        let mut world = World::new();
+        world.init_resource::<Log>();
+        world.insert_resource(FallbackErrorHandler(|mut error, context| {
+            assert!(matches!(context, ErrorContext::System { .. }));
+            let id = error
+                .take_payload()
+                .unwrap()
+                .downcast::<ThreadId>()
+                .unwrap();
+            *PANIC_THREAD.lock().unwrap() = Some(*id);
+        }));
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                |_: NonSendMarker| {
+                    std::panic::panic_any(thread::current().id());
+                },
+                |log: ResMut<Log>| {
+                    assert!(PANIC_THREAD.lock().unwrap().is_some());
+                    record(log);
+                },
+            )
+                .chain(),
+        );
+        let worker = run_on_worker(&mut world, &mut schedule, 1);
+        assert_eq!(
+            PANIC_THREAD.lock().unwrap().take(),
+            Some(thread::current().id())
+        );
+        assert_eq!(world.resource::<Log>().0, [worker]);
     }
 }
