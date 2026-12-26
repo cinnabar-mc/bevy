@@ -24,9 +24,12 @@ use bevy_shader::{
 };
 use bevy_tasks::Task;
 use bevy_utils::default;
-use core::{future::Future, mem};
+use core::mem;
 use std::sync::{Mutex, PoisonError};
+use tasks::create_pipeline_task;
 use wgpu::{PipelineCompilationOptions, VertexBufferLayout as RawVertexBufferLayout};
+
+mod tasks;
 
 /// A pipeline defining the data layout and shader logic for a specific GPU task.
 ///
@@ -229,8 +232,10 @@ pub struct PipelineCache {
     new_pipelines: Mutex<Vec<CachedPipeline>>,
     global_shader_defs: Vec<ShaderDefVal>,
     /// If `true`, disables asynchronous pipeline compilation.
-    /// This has no effect on macOS, wasm, or without the `multi_threaded` feature.
+    /// On macOS this also requires [`Self::set_async_pipeline_compilation_on_macos`].
+    /// This has no effect on wasm or without the `multi_threaded` feature.
     pub(crate) synchronous_pipeline_compilation: bool,
+    async_pipeline_compilation_on_macos: bool,
     /// If `true`, the shader cache needs to be repopulated from the main world's `Assets<Shader>`.
     needs_shader_reload: bool,
     /// GPU pipeline cache shared by all pipelines when supported by the device.
@@ -304,9 +309,29 @@ impl PipelineCache {
             pipelines: default(),
             global_shader_defs,
             synchronous_pipeline_compilation,
+            async_pipeline_compilation_on_macos: false,
             needs_shader_reload: true,
             cache,
         }
+    }
+
+    /// Opts into worker-thread compilation on macOS when synchronous compilation is disabled.
+    ///
+    /// The default is `false`, preserving Bevy's synchronous Metal path. Worker compiles
+    /// run inside an Objective-C autorelease pool. This does not use Metal's native
+    /// asynchronous compilation API and applications should measure their target drivers.
+    /// This has no effect on other platforms or without the `multi_threaded` feature.
+    pub fn set_async_pipeline_compilation_on_macos(&mut self, enabled: bool) {
+        self.async_pipeline_compilation_on_macos = enabled;
+    }
+
+    /// Supplies an optional driver cache for subsequently started render, compute and mesh pipelines.
+    ///
+    /// The cache must belong to this render device, with `wgpu::Features::PIPELINE_CACHE`
+    /// enabled. Currently wgpu supports this only on Vulkan. The application owns cache
+    /// creation and persistence. Passing `None` disables the shared cache.
+    pub fn set_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
+        self.cache = cache.map(WgpuPipelineCache::new);
     }
 
     /// Get the state of a cached render pipeline.
@@ -675,6 +700,7 @@ impl PipelineCache {
                 ))
             },
             self.synchronous_pipeline_compilation,
+            self.async_pipeline_compilation_on_macos,
         )
     }
 
@@ -738,6 +764,7 @@ impl PipelineCache {
                 ))
             },
             self.synchronous_pipeline_compilation,
+            self.async_pipeline_compilation_on_macos,
         )
     }
 
@@ -877,6 +904,7 @@ impl PipelineCache {
                 ))
             },
             self.synchronous_pipeline_compilation,
+            self.async_pipeline_compilation_on_macos,
         )
     }
     /// Process the pipeline queue and create all pending pipelines if possible.
@@ -1080,36 +1108,5 @@ fn pipeline_error_context(cached_pipeline: &CachedPipeline) -> String {
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-))]
-fn create_pipeline_task(
-    task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
-    sync: bool,
-) -> CachedPipelineState {
-    if !sync {
-        return CachedPipelineState::Creating(bevy_tasks::AsyncComputeTaskPool::get().spawn(task));
-    }
-
-    match bevy_tasks::block_on(task) {
-        Ok(pipeline) => CachedPipelineState::Ok(pipeline),
-        Err(err) => CachedPipelineState::Err(err),
-    }
-}
-
-#[cfg(any(
-    target_family = "wasm",
-    target_os = "macos",
-    not(feature = "multi_threaded")
-))]
-fn create_pipeline_task(
-    task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
-    _sync: bool,
-) -> CachedPipelineState {
-    match bevy_tasks::block_on(task) {
-        Ok(pipeline) => CachedPipelineState::Ok(pipeline),
-        Err(err) => CachedPipelineState::Err(err),
-    }
-}
+#[cfg(test)]
+mod tests;
