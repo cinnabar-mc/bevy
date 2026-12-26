@@ -8,6 +8,7 @@ mod wgpu_wrapper;
 
 pub use frame_submission::{frame_tail_submission, FrameSubmission, SubmitInFrameTail};
 pub use frame_tail::{run_frame_tail, FrameTailOnRenderThread, RenderFrameTail};
+pub(crate) use render_context::try_run_render_schedule;
 pub use render_context::{
     run_render_schedule, CurrentView, FlushCommands, PendingCommandBuffers, RenderContext,
     RenderContextState, SerialRenderExecutor, ViewQuery,
@@ -102,7 +103,7 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
-    world.run_schedule(RenderGraph);
+    run_render_schedule(world, RenderGraph);
 
     // The graph submits its pending command buffers in `RenderGraphSystems::Submit`. Work recorded
     // after that submission, or by a graph without a submitting system, must still reach the GPU
@@ -117,13 +118,7 @@ pub fn render_system(
         }
     }
 
-    // Even a headless frame needs a submit to flush queued writes and poll map callbacks.
-    if !world
-        .resource_mut::<PendingCommandBuffers>()
-        .take_finished_any()
-    {
-        world.resource::<RenderQueue>().submit([]);
-    }
+    flush_if_idle(world);
 
     {
         #[cfg(feature = "trace")]
@@ -166,6 +161,19 @@ pub fn render_system(
     }
 
     crate::view::screenshot::collect_screenshots(world);
+}
+
+/// Flushes queued writes and map callbacks once even on headless frames.
+fn flush_if_idle(world: &mut World) {
+    if !world
+        .resource_mut::<PendingCommandBuffers>()
+        .take_finished_any()
+    {
+        let index = world.resource::<RenderQueue>().submit([]);
+        world
+            .resource_mut::<PendingCommandBuffers>()
+            .record_submission(index);
+    }
 }
 
 /// Encodes this frame's screenshot captures and GPU readback copies into the frame encoder after

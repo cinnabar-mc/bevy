@@ -2665,6 +2665,7 @@ unsafe impl<D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
     type State = QueryState<D, F>;
     type Item<'world, 'state> = &'state mut QueryState<D, F>;
     const EXCLUSIVITY: SystemParamExclusivity = SystemParamExclusivity::Never;
+    const MAY_APPLY_DEFERRED: bool = false;
 
     fn init_state(world: &mut World) -> Self::State {
         QueryState::new(world)

@@ -83,8 +83,7 @@ wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner))
 #[derive(Resource)]
 pub struct PendingCommandBuffers {
     inner: Mutex<WgpuPendingCommandBuffersInner>,
-    /// Index of the latest submission made by [`Self::submit`], until
-    /// [`Self::take_submission`] takes it.
+    /// Latest waitable index, including the empty flush on idle frames.
     submission: Option<SubmissionIndex>,
 }
 
@@ -179,7 +178,14 @@ impl PendingCommandBuffers {
         #[cfg(feature = "trace")]
         let _span = info_span!("queue_submit", count = buffer_count).entered();
         let index = queue.submit(buffers);
-        self.submission = Some(index);
+        self.record_submission(index);
+    }
+
+    /// Keeps the last waitable index when a later submit returns none.
+    pub(super) fn record_submission(&mut self, index: Option<SubmissionIndex>) {
+        if let Some(index) = index {
+            self.submission = Some(index);
+        }
     }
 
     /// Moves every pending command buffer and encoder into `tail`, which finishes them and submits
@@ -220,11 +226,11 @@ impl PendingCommandBuffers {
     }
 
     /// Reports immediate and deferred submissions since the previous call.
-    pub(crate) fn take_finished_any(&mut self) -> bool {
+    pub(super) fn take_finished_any(&mut self) -> bool {
         core::mem::take(&mut self.inner().finished_any)
     }
 
-    /// Takes the index of the latest submission made by [`Self::submit`] since the previous call.
+    /// Takes the latest waitable index from [`Self::submit`] or an idle frame's empty flush.
     ///
     /// Code that bounds or waits for the GPU work of recent frames reads the frame's index here
     /// instead of making a submission of its own to obtain one.
@@ -448,11 +454,20 @@ impl SystemExecutor for SerialRenderExecutor {
 /// Whether the schedule's [`RenderContext`]s share the frame encoder then depends only on its own
 /// executor, not on the executor of the schedule running it.
 pub fn run_render_schedule(world: &mut World, label: impl ScheduleLabel) {
+    try_run_render_schedule(world, label).unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// Lets each nested schedule opt into sharing the encoder, including optional schedules.
+pub(crate) fn try_run_render_schedule(
+    world: &mut World,
+    label: impl ScheduleLabel,
+) -> Result<(), bevy_ecs::world::error::TryRunScheduleError> {
     let serial = set_serial(world, false);
-    world.run_schedule(label);
+    let result = world.try_run_schedule(label);
     if let Some(serial) = serial {
         set_serial(world, serial);
     }
+    result
 }
 
 /// Sets whether render systems may share the frame encoder, returning the previous setting if the
@@ -764,7 +779,7 @@ unsafe impl<'w, 's, D: bevy_ecs::query::ReadOnlyQueryData + 'static, F: QueryFil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::RenderQueue;
+    use crate::renderer::{flush_if_idle, RenderQueue};
     use crate::test_utils::create_dummy_device;
     use alloc::sync::Arc;
     use bevy_ecs::schedule::Schedule;
@@ -917,6 +932,20 @@ mod tests {
     }
 
     #[test]
+    fn recovery_does_not_lend_its_encoder_to_a_non_serial_render_schedule() {
+        let mut world = world();
+        world.init_resource::<crate::RenderScheduleOrder>();
+        let mut render = schedule(crate::Render, false);
+        render.add_systems((encode, encode).chain());
+        world.add_schedule(render);
+        let mut recovery = schedule(crate::RenderRecovery, true);
+        recovery.add_systems((encode, crate::run_render_schedule, encode, encode).chain());
+        recovery.run(&mut world);
+        assert_eq!(entries(&mut world), "EEEF");
+        assert_eq!(submit(&mut world), 4);
+    }
+
+    #[test]
     fn each_submission_reports_its_index_once() {
         let mut world = world();
         let mut schedule = schedule(Outer, true);
@@ -938,6 +967,15 @@ mod tests {
     }
 
     #[test]
+    fn the_idle_flush_supplies_one_waitable_index() {
+        let mut world = world();
+        flush_if_idle(&mut world);
+        let mut pending = world.resource_mut::<PendingCommandBuffers>();
+        assert!(pending.take_submission().is_some());
+        assert!(pending.take_submission().is_none());
+    }
+
+    #[test]
     fn a_tail_submission_runs_after_the_render_schedule_with_its_waiting_work() {
         let mut world = world();
         let mut schedule = schedule(Outer, true);
@@ -951,9 +989,7 @@ mod tests {
             .submit_in_tail(&queue, &tail, &submission);
         assert!(world.resource::<PendingCommandBuffers>().is_empty());
         // A tail submission must suppress the empty-frame fallback before the tail runs.
-        assert!(world
-            .resource_mut::<PendingCommandBuffers>()
-            .take_finished_any());
+        flush_if_idle(&mut world);
         assert!(!world
             .resource_mut::<PendingCommandBuffers>()
             .take_finished_any());
@@ -1019,7 +1055,7 @@ mod tests {
         world.resource_mut::<PendingCommandBuffers>().submit(&queue);
         schedule.run(&mut world);
         world.resource_mut::<PendingCommandBuffers>().submit(&queue);
-        let marker = queue.submit([]);
+        let marker = queue.submit([]).expect("noop submission index");
         let mut pending = world.resource_mut::<PendingCommandBuffers>();
         let taken = pending.take_submission().expect("the graph's submission");
         assert_eq!(submission_number(&taken) + 1, submission_number(&marker));

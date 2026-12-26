@@ -43,7 +43,7 @@ pub struct SubmitInFrameTail;
 
 #[derive(Default)]
 struct FrameSubmissionState {
-    /// Index of the latest submission made in the frame tail, until taken.
+    /// Index of the latest waitable submission made in the frame tail, until taken.
     index: Option<SubmissionIndex>,
     /// Work waiting for a submission deferred into the frame tail; `None` while none is.
     after: Option<Vec<SubmitWork>>,
@@ -80,7 +80,7 @@ impl FrameSubmission {
         self.state().after.is_some()
     }
 
-    /// Takes the index of the latest submission made in the frame tail since the previous call.
+    /// Takes the latest waitable index from the frame tail since the previous call.
     pub fn take_index(&self) -> Option<SubmissionIndex> {
         self.state().index.take()
     }
@@ -94,12 +94,13 @@ impl FrameSubmission {
         state.deferred
     }
 
-    /// Records the tail's submission `index` for deferred submission `sequence`, then runs the
-    /// waiting work if no later submission was deferred this frame.
-    pub(super) fn finish_deferred(&self, sequence: u64, index: SubmissionIndex) {
+    /// The last submit releases waiting work even when wgpu returns no waitable index.
+    pub(super) fn finish_deferred(&self, sequence: u64, index: Option<SubmissionIndex>) {
         let after = {
             let mut state = self.state();
-            state.index = Some(index);
+            if let Some(index) = index {
+                state.index = Some(index);
+            }
             if state.deferred == sequence {
                 state.after.take()
             } else {
@@ -145,10 +146,25 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    fn index() -> SubmissionIndex {
-        let (device, queue) = wgpu::Device::noop(&Default::default());
-        let _ = device;
+    fn index() -> Option<SubmissionIndex> {
+        let (_device, queue) = wgpu::Device::noop(&Default::default());
         queue.submit([])
+    }
+
+    #[test]
+    fn a_submit_without_an_index_still_releases_waiting_work() {
+        let submission = FrameSubmission::default();
+        let sequence = submission.begin_deferred();
+        let ran = Arc::new(Mutex::new(false));
+        let flag = ran.clone();
+        let reader = submission.clone();
+        submission.after_submit(move || {
+            assert!(reader.take_index().is_none());
+            *flag.lock().unwrap() = true;
+        });
+        submission.finish_deferred(sequence, None);
+        assert!(*ran.lock().unwrap());
+        assert!(!submission.is_deferring());
     }
 
     #[test]

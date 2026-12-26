@@ -1,5 +1,8 @@
 use crate::{
-    change_detection::{CheckChangeTicks, ComponentTickCells, ComponentTicks, MaybeLocation, Tick},
+    change_detection::{
+        CheckChangeTicks, ComponentTickCells, ComponentTickPointers, ComponentTicks, MaybeLocation,
+        Tick,
+    },
     component::{ComponentId, ComponentInfo},
     entity::{Entity, EntityIndex},
     storage::{AbortOnPanic, Column, TableRow, VecExtensions},
@@ -212,7 +215,7 @@ impl ComponentSparseSet {
         }
     }
 
-    /// The counters that tell whether pointers returned by [`Self::get_with_ticks`] for an entity
+    /// The counters that tell whether pointers returned by [`Self::get_with_tick_pointers`] for an entity
     /// still address that entity's value and change ticks; see [`SetVersions`].
     #[inline]
     pub(crate) fn structure_version(&self) -> &Arc<SetVersions> {
@@ -339,6 +342,25 @@ impl ComponentSparseSet {
             // SAFETY: if the sparse index points to something in the dense vec, it exists
             unsafe { self.dense.get_data_unchecked(dense_index) }
         })
+    }
+
+    /// Returns pointers that can be cached while [`SetVersions`] and the row remain valid.
+    #[inline]
+    pub(crate) fn get_with_tick_pointers(
+        &self,
+        entity: Entity,
+    ) -> Option<(TableRow, Ptr<'_>, ComponentTickPointers)> {
+        let row = self.row(entity)?;
+        #[cfg(debug_assertions)]
+        assert_eq!(entity, self.entities[row.index()]);
+        // SAFETY: The sparse index identifies an initialized row in every dense array.
+        unsafe {
+            Some((
+                row,
+                self.dense.get_data_unchecked(row),
+                self.dense.get_tick_pointers_unchecked(row),
+            ))
+        }
     }
 
     /// Returns references to the entity's component value and its added and changed ticks.

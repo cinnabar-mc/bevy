@@ -9,10 +9,9 @@ type TailWork = Box<dyn FnOnce() + Send>;
 /// Queues this frame's work that needs no render world, such as presenting swap chains or polling
 /// the device, to run after the render schedule.
 ///
-/// With [`PipelinedRenderingPlugin`](crate::pipelined_rendering::PipelinedRenderingPlugin) the render
-/// thread runs the queue right after it sends the render app back to the main app, so the next
-/// extraction overlaps it. Without it, [`run_frame_tail`] runs the queue at the end of the render
-/// schedule. Either way the queue runs in order, and before the next render schedule starts.
+/// With `PipelinedRenderingPlugin` the render thread runs the queue after handing the app back,
+/// overlapping the next extraction. Otherwise [`run_frame_tail`] runs it at the end of the render
+/// schedule. The queue always runs in order before the next render schedule starts.
 #[derive(Resource, Clone, Default)]
 pub struct RenderFrameTail(Arc<Mutex<Vec<TailWork>>>);
 

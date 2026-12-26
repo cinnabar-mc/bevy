@@ -194,26 +194,24 @@ impl<T> ThinArrayPtr<T> {
         }
     }
 
+    /// Returns a pointer derived directly from the allocation, without borrowing the element.
+    ///
+    /// # Safety
+    /// `index` must be within the allocation.
+    #[inline]
+    pub(crate) unsafe fn get_ptr_unchecked(&self, index: usize) -> NonNull<T> {
+        // SAFETY: The caller guarantees the offset stays within this allocation.
+        unsafe { self.data.add(index) }
+    }
+
     /// Get a reference to the element at `index`. This method doesn't do any bounds checking.
     ///
     /// # Safety
     /// - `index` must be safe to read.
     #[inline]
     pub unsafe fn get_unchecked(&self, index: usize) -> &'_ T {
-        // SAFETY:
-        // - `self.data` and the resulting pointer are in the same allocated object
-        // - the memory address of the last element doesn't overflow `isize`, so if `index` is in bounds, it won't overflow either
-        let ptr = unsafe { self.data.as_ptr().add(index) };
-        // SAFETY:
-        // - The pointer is properly aligned
-        // - It is dereferenceable (all in the same allocation)
-        // - `index` < `len` and the element is safe to write to, so its valid
-        // - We have a reference to self, so no other mutable accesses to the element can occur
-        unsafe {
-            ptr.as_ref()
-                // SAFETY: We can use `unwrap_unchecked` because the pointer isn't null)
-                .unwrap_unchecked()
-        }
+        // SAFETY: The caller guarantees a live, readable element for this borrow.
+        unsafe { self.get_ptr_unchecked(index).as_ref() }
     }
 
     /// Get a mutable reference to the element at `index`. This method doesn't do any bounds checking.

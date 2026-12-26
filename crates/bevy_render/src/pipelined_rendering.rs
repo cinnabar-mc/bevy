@@ -46,6 +46,8 @@ pub struct RenderAppChannels {
 #[derive(Debug)]
 struct RenderProgress {
     base: Instant,
+    /// Held from before handoff through the final present, even while extraction runs.
+    tail: async_lock::Mutex<()>,
     /// Nanoseconds after `base` at which the current render update started; 0 while the render
     /// thread holds no render app.
     started: AtomicU64,
@@ -58,6 +60,7 @@ impl RenderProgress {
     fn new() -> Self {
         Self {
             base: Instant::now(),
+            tail: async_lock::Mutex::new(()),
             started: AtomicU64::new(0),
             average: AtomicU64::new(0),
         }
@@ -157,7 +160,7 @@ impl RenderAppChannels {
     /// Polls for the render app when the render thread is predicted to send it back within the
     /// spin budget, so the main thread does not have to block and be woken for it. Returns `None`
     /// when it is not due that soon, does not arrive within the budget, or the render thread is
-    /// gone; the caller then blocks on [`Self::recv`].
+    /// gone. Extraction then waits for the handoff.
     fn try_recv_soon(&mut self) -> Option<SubApp> {
         let due = self.progress.due_in()?;
         if self.spin_budget.is_zero() || due > self.spin_budget {
@@ -181,15 +184,22 @@ impl RenderAppChannels {
         }
     }
 
-    /// Receive the `render_app` from the rendering thread.
-    /// Return `None` if the render thread has panicked.
+    /// Receives the render app and waits for its frame tail so shutdown can retire window surfaces.
+    /// Returns `None` if the render thread disconnected before handoff.
     pub async fn recv(&mut self) -> Option<SubApp> {
+        let render_app = self.recv_for_extraction().await?;
+        drop(self.progress.tail.lock().await);
+        Some(render_app)
+    }
+
+    /// Extraction needs the world back but can overlap the previous frame's presentation.
+    async fn recv_for_extraction(&mut self) -> Option<SubApp> {
         let render_app = self.render_to_app_receiver.recv().await.ok()?;
         self.render_app_in_render_thread = false;
         Some(render_app)
     }
 
-    /// Takes the render app if the render thread has already sent it back, without waiting.
+    /// Takes the returned render app without waiting for its frame tail.
     ///
     /// Returns `None` both when the render app is still in the render thread and when the
     /// render thread is gone; [`Self::recv`] tells the two apart.
@@ -202,7 +212,7 @@ impl RenderAppChannels {
 
 impl Drop for RenderAppChannels {
     fn drop(&mut self) {
-        if self.render_app_in_render_thread {
+        if self.render_app_in_render_thread || self.progress.tail.try_lock().is_none() {
             // The render world's non-send data was initialized on the main thread,
             // so wait for the render app to return and drop it here.
             //
@@ -213,7 +223,16 @@ impl Drop for RenderAppChannels {
                     true,
                     Some(&self.main_thread_executor.0),
                     |scope| {
-                        scope.spawn(async { self.render_to_app_receiver.recv().await.ok() });
+                        scope.spawn(async {
+                            let app = if self.render_app_in_render_thread {
+                                self.render_to_app_receiver.recv().await.ok()
+                            } else {
+                                None
+                            };
+                            // The app can already be back while its last present is outstanding.
+                            drop(self.progress.tail.lock().await);
+                            app
+                        });
                     },
                 );
             }));
@@ -406,6 +425,11 @@ fn update_and_return(
         .world()
         .get_resource::<crate::renderer::RenderFrameTail>()
         .cloned();
+    // Publish the barrier before the app. Unwinding a panicking tail releases it too.
+    let _presenting = progress
+        .tail
+        .try_lock()
+        .expect("only one render app is in flight");
     if sender.send_blocking(render_app).is_err() {
         return false;
     }
@@ -434,7 +458,7 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                             // Poll the receive on this thread: the scope ticks it while running
                             // main-thread tasks, and the render thread's send wakes this thread.
                             // Spawning it onto the pool would wake a worker every frame.
-                            s.spawn_on_scope(async { render_channels.recv().await });
+                            s.spawn_on_scope(async { render_channels.recv_for_extraction().await });
                         })
                         .pop()
                         .unwrap()
@@ -549,24 +573,73 @@ mod tests {
         assert!(render_app_spin(4) > Duration::ZERO);
     }
 
-    /// The main app gets the render app back while the frame tail's work is still running.
+    /// Starts a single frame with the same handoff and completion barrier as the render loop.
+    fn start_frame(
+        tail_work: impl FnOnce() + Send + 'static,
+    ) -> (RenderAppChannels, JoinHandle<bool>) {
+        let (send, incoming) = async_channel::bounded(1);
+        let (return_app, receive) = async_channel::bounded(1);
+        let mut channels = RenderAppChannels::new(send, receive, MainThreadExecutor::new());
+        let progress = channels.progress.clone();
+        let tail = crate::renderer::RenderFrameTail::default();
+        tail.defer(tail_work);
+        let mut render_app = SubApp::new();
+        render_app.insert_resource(tail);
+        assert!(channels.send_blocking(render_app));
+        let render_thread = thread::spawn(move || {
+            update_and_return(incoming.recv_blocking().unwrap(), &return_app, &progress)
+        });
+        (channels, render_thread)
+    }
+
+    #[test]
+    fn shutdown_receive_waits_for_the_last_present() {
+        let (release, released) = mpsc::channel::<()>();
+        let (started, presenting) = mpsc::channel();
+        let (mut channels, render_thread) = start_frame(move || {
+            started.send(()).unwrap();
+            released.recv_timeout(TIMEOUT).unwrap();
+        });
+        presenting.recv_timeout(TIMEOUT).unwrap();
+        let mut shutdown = core::pin::pin!(channels.recv());
+        assert!(block_on(bevy_tasks::poll_once(&mut shutdown)).is_none());
+        release.send(()).unwrap();
+        let returned = block_on(shutdown).unwrap();
+        assert!(render_thread.join().unwrap());
+        drop(returned);
+    }
+
+    /// Extraction can overlap a blocked tail, but dropping the channels must drain it.
+    #[test]
+    fn drop_waits_for_the_tail_even_after_extraction_received_the_app() {
+        run_on_main_thread(|| {
+            let executor = MainThreadExecutor::new();
+            let (finished, presented) = mpsc::channel();
+            let (mut channels, render_thread) = start_frame(move || {
+                // Only the main thread pumping its executor during shutdown can release the tail.
+                block_on(executor.0.spawn(async {}));
+                finished.send(()).unwrap();
+            });
+            let returned = block_on(channels.recv_for_extraction()).unwrap();
+            assert!(presented.try_recv().is_err());
+            drop(channels);
+            presented
+                .try_recv()
+                .expect("present completed before drop returned");
+            assert!(render_thread.join().unwrap());
+            drop(returned);
+        });
+    }
+
     #[test]
     fn the_frame_tail_runs_after_the_render_app_is_sent_back() {
-        let (sender, receiver) = async_channel::bounded::<SubApp>(1);
-        let tail = crate::renderer::RenderFrameTail::default();
-        let mut render_app = SubApp::new();
-        render_app.insert_resource(tail.clone());
         let (release, released) = mpsc::channel::<()>();
         let (ran, tail_ran) = mpsc::channel::<()>();
-        // Blocks until the main side has the render app, so running it before the send times out.
-        tail.defer(move || {
+        let (mut channels, render_thread) = start_frame(move || {
             released.recv_timeout(TIMEOUT).unwrap();
             ran.send(()).unwrap();
         });
-        let render_thread =
-            thread::spawn(move || update_and_return(render_app, &sender, &RenderProgress::new()));
-
-        let returned = receiver.recv_blocking().unwrap();
+        let returned = block_on(channels.recv_for_extraction()).unwrap();
         assert!(tail_ran.try_recv().is_err());
         release.send(()).unwrap();
         tail_ran.recv_timeout(TIMEOUT).unwrap();

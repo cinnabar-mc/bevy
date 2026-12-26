@@ -5,8 +5,8 @@ use crate::{
     archetype::{Archetype, Archetypes},
     bundle::Bundles,
     change_detection::{
-        ComponentTickCells, ComponentTicks, ComponentTicksMut, ComponentTicksRef, MaybeLocation,
-        MutUntyped, Tick,
+        ComponentTickCells, ComponentTickPointers, ComponentTicks, ComponentTicksMut,
+        ComponentTicksRef, MaybeLocation, MutUntyped, Tick,
     },
     component::{ComponentId, Components, Mutable, StorageType},
     entity::{
@@ -24,9 +24,7 @@ use crate::{
 use alloc::boxed::Box;
 use bevy_platform::sync::{atomic::Ordering, Arc};
 use bevy_ptr::Ptr;
-use core::{
-    any::TypeId, cell::UnsafeCell, fmt::Debug, marker::PhantomData, panic::Location, ptr::NonNull,
-};
+use core::{any::TypeId, cell::UnsafeCell, fmt::Debug, marker::PhantomData, ptr::NonNull};
 use thiserror::Error;
 
 /// Variant of the [`World`] where resource and component accesses take `&self`, and the responsibility to avoid
@@ -771,18 +769,20 @@ impl<'w> UnsafeWorldCell<'w> {
         let entity = unsafe { self.resource_entities() }.get(component_id)?;
         let storage_type = self.components().get_info(component_id)?.storage_type();
         let location = self.get_entity(entity).ok()?.location();
+        if storage_type == StorageType::SparseSet {
+            // SAFETY: The caller grants access to this resource's value and ticks.
+            let set = unsafe { self.fetch_sparse_set(component_id) }?;
+            let pointers = cache
+                .0
+                .insert(CachedResourcePointers::new(set, entity, previous)?);
+            // SAFETY: The row was just resolved and the caller upholds access for 'w.
+            return Some(unsafe { pointers.cells() });
+        }
         // SAFETY:
         // - caller ensures there is no `&mut World` and no mutable borrow of this resource
         // - caller ensures that we have permission to access this resource
         // - storage_type and location are valid
-        let (value, cells) =
-            unsafe { get_component_and_ticks(self, component_id, storage_type, entity, location) }?;
-        if storage_type == StorageType::SparseSet {
-            // SAFETY: Only the set's counters and sparse index are read.
-            let set = unsafe { self.fetch_sparse_set(component_id) }?;
-            cache.0 = CachedResourcePointers::new(set, entity, value, &cells, previous);
-        }
-        Some((value, cells))
+        unsafe { get_component_and_ticks(self, component_id, storage_type, entity, location) }
     }
 
     // Shorthand helper function for getting the data and change ticks for a resource.
@@ -1618,6 +1618,7 @@ impl ContainsEntity for UnsafeEntityCell<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::change_detection::{CheckChangeTicks, DetectChanges};
     use alloc::vec::Vec;
 
     #[test]
@@ -1648,11 +1649,22 @@ mod tests {
             .as_mut()
             .is_some_and(|pointers| pointers.is_current(set));
         if !reused {
-            let (value, cells) = set.get_with_ticks(entity).unwrap();
-            *cache = CachedResourcePointers::new(set, entity, value, &cells, cache.take());
+            *cache = CachedResourcePointers::new(set, entity, cache.take());
         }
         // SAFETY: The pointers are current and `world` is borrowed shared.
-        let (value, _) = unsafe { cache.as_ref().unwrap().cells() };
+        let (value, cells) = unsafe { cache.as_ref().unwrap().cells() };
+        // SAFETY: Only shared access is possible through this world borrow.
+        let ticks = unsafe {
+            ComponentTicksRef::from_tick_cells(
+                cells,
+                world.last_change_tick(),
+                world.read_change_tick(),
+            )
+        };
+        let live = world.entity(entity).get_ref::<Stored>().unwrap();
+        assert_eq!(*ticks.added, live.added());
+        assert_eq!(*ticks.changed, live.last_changed());
+        assert_eq!(ticks.changed_by.copied(), live.changed_by());
         let expected = set.get_with_ticks(entity).unwrap().0.as_ptr();
         assert_eq!(
             value.as_ptr(),
@@ -1661,6 +1673,22 @@ mod tests {
         );
         // SAFETY: `value` points to a live `Stored`.
         (reused, value.as_ptr(), unsafe { value.deref::<Stored>() }.0)
+    }
+
+    #[test]
+    fn cached_ticks_survive_in_place_replacement_and_tick_clamping() {
+        let mut world = World::new();
+        let entity = world.spawn(Stored(1)).id();
+        let mut cache = None;
+        assert!(!resolve(&world, entity, &mut cache).0);
+
+        world.increment_change_tick();
+        world.entity_mut(entity).insert(Stored(2));
+        assert!(resolve(&world, entity, &mut cache).0);
+
+        let check = CheckChangeTicks(Tick::new(u32::MAX));
+        world.storages.sparse_sets.check_change_ticks(check);
+        assert!(resolve(&world, entity, &mut cache).0);
     }
 
     #[test]
@@ -1778,9 +1806,7 @@ struct CachedResourcePointers {
     entity: Entity,
     row: TableRow,
     value: NonNull<u8>,
-    added: NonNull<UnsafeCell<Tick>>,
-    changed: NonNull<UnsafeCell<Tick>>,
-    changed_by: MaybeLocation<NonNull<UnsafeCell<&'static Location<'static>>>>,
+    ticks: ComponentTickPointers,
 }
 
 // SAFETY: The pointers are only dereferenced by `UnsafeWorldCell::get_resource_with_ticks_cached`,
@@ -1794,13 +1820,8 @@ impl CachedResourcePointers {
     /// Keeps pointers just read from `set` for `entity` together with the set's counters and the
     /// entity's row. Reuses `previous`'s handle on the counters when it came from the same set,
     /// sparing the reference-count updates.
-    fn new(
-        set: &ComponentSparseSet,
-        entity: Entity,
-        value: Ptr<'_>,
-        cells: &ComponentTickCells<'_>,
-        previous: Option<Self>,
-    ) -> Option<Self> {
+    fn new(set: &ComponentSparseSet, entity: Entity, previous: Option<Self>) -> Option<Self> {
+        let (row, value, ticks) = set.get_with_tick_pointers(entity)?;
         let current = set.structure_version();
         let versions = match previous {
             Some(previous) if Arc::ptr_eq(&previous.versions, current) => previous.versions,
@@ -1811,12 +1832,10 @@ impl CachedResourcePointers {
             removed: versions.removed.load(Ordering::Relaxed),
             versions,
             entity,
-            row: set.row(entity)?,
+            row,
             // SAFETY: `Ptr` is never null.
             value: unsafe { NonNull::new_unchecked(value.as_ptr().cast_mut()) },
-            added: NonNull::from(cells.added),
-            changed: NonNull::from(cells.changed),
-            changed_by: cells.changed_by.map(NonNull::from),
+            ticks,
         })
     }
 
@@ -1861,14 +1880,14 @@ impl CachedResourcePointers {
     /// and the caller must hold access to the resource for `'w`.
     #[inline]
     unsafe fn cells<'w>(&self) -> (Ptr<'w>, ComponentTickCells<'w>) {
-        // SAFETY: Upheld by the caller; the pointers came from live references into the storage.
+        // SAFETY: The caller validated the row and allocations and holds access for 'w.
         unsafe {
             (
                 Ptr::new(self.value),
                 ComponentTickCells {
-                    added: self.added.as_ref(),
-                    changed: self.changed.as_ref(),
-                    changed_by: self.changed_by.map(|changed_by| changed_by.as_ref()),
+                    added: self.ticks.added.as_ref(),
+                    changed: self.ticks.changed.as_ref(),
+                    changed_by: self.ticks.changed_by.map(|changed_by| changed_by.as_ref()),
                     summary_tick: None,
                 },
             )
