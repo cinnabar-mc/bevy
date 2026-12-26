@@ -3,7 +3,7 @@ use std::panic::{catch_unwind, resume_unwind};
 
 use alloc::sync::Arc;
 use async_channel::{Receiver, Sender, TryRecvError};
-use bevy_platform::time::Instant;
+use bevy_platform::{cell::SyncCell, time::Instant};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -33,6 +33,8 @@ pub struct RenderAppChannels {
     app_to_render_sender: Sender<SubApp>,
     render_to_app_receiver: Receiver<SubApp>,
     render_app_in_render_thread: bool,
+    /// Keeps the app here if a receive is cancelled while waiting for the frame tail.
+    pending_app: SyncCell<Option<Box<SubApp>>>,
     /// Pumped during shutdown so the render app's main-thread tasks can finish.
     main_thread_executor: MainThreadExecutor,
     /// Shared with the render thread: when its current update started and how long updates take.
@@ -131,6 +133,7 @@ impl RenderAppChannels {
             app_to_render_sender,
             render_to_app_receiver,
             render_app_in_render_thread: false,
+            pending_app: SyncCell::new(None),
             main_thread_executor,
             progress: Arc::new(RenderProgress::new()),
             spin_budget: main_spin_budget(
@@ -187,9 +190,15 @@ impl RenderAppChannels {
     /// Receives the render app and waits for its frame tail so shutdown can retire window surfaces.
     /// Returns `None` if the render thread disconnected before handoff.
     pub async fn recv(&mut self) -> Option<SubApp> {
-        let render_app = self.recv_for_extraction().await?;
+        if self.pending_app.get().is_none() {
+            let render_app = self.recv_for_extraction().await?;
+            if self.progress.tail.try_lock().is_some() {
+                return Some(render_app);
+            }
+            *self.pending_app.get() = Some(Box::new(render_app));
+        }
         drop(self.progress.tail.lock().await);
-        Some(render_app)
+        self.pending_app.get().take().map(|app| *app)
     }
 
     /// Extraction needs the world back but can overlap the previous frame's presentation.
@@ -204,6 +213,9 @@ impl RenderAppChannels {
     /// Returns `None` both when the render app is still in the render thread and when the
     /// render thread is gone; [`Self::recv`] tells the two apart.
     pub fn try_recv(&mut self) -> Option<SubApp> {
+        if let Some(app) = self.pending_app.get().take() {
+            return Some(*app);
+        }
         let render_app = self.render_to_app_receiver.try_recv().ok()?;
         self.render_app_in_render_thread = false;
         Some(render_app)
@@ -212,13 +224,18 @@ impl RenderAppChannels {
 
 impl Drop for RenderAppChannels {
     fn drop(&mut self) {
-        if self.render_app_in_render_thread || self.progress.tail.try_lock().is_none() {
+        let wait = self.render_app_in_render_thread || self.progress.tail.try_lock().is_none();
+        if wait || self.pending_app.get().is_some() {
             // The render world's non-send data was initialized on the main thread,
             // so wait for the render app to return and drop it here.
             //
             // A blocking receive would deadlock if the final render update has queued
             // main-thread tasks. Pump their executor while waiting, as renderer_extract does.
             let result = catch_unwind(AssertUnwindSafe(|| {
+                let _pending_app = self.pending_app.get().take();
+                if !wait {
+                    return;
+                }
                 ComputeTaskPool::get().scope_with_executor(
                     true,
                     Some(&self.main_thread_executor.0),
@@ -590,6 +607,21 @@ mod tests {
             update_and_return(incoming.recv_blocking().unwrap(), &return_app, &progress)
         });
         (channels, render_thread)
+    }
+
+    #[test]
+    fn cancelling_recv_during_the_tail_preserves_the_render_app() {
+        let (release, released) = mpsc::channel::<()>();
+        let (started, presenting) = mpsc::channel();
+        let (mut channels, render_thread) = start_frame(move || {
+            started.send(()).unwrap();
+            released.recv_timeout(TIMEOUT).unwrap();
+        });
+        presenting.recv_timeout(TIMEOUT).unwrap();
+        assert!(block_on(bevy_tasks::poll_once(channels.recv())).is_none());
+        release.send(()).unwrap();
+        assert!(render_thread.join().unwrap());
+        assert!(block_on(channels.recv()).is_some());
     }
 
     #[test]

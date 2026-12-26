@@ -1084,7 +1084,7 @@ pub fn create_surfaces(
             }
             let caps = data.capabilities(&render_adapter);
             let Some(present_mode) = present_mode(&window, &caps) else {
-                data.recovery.retry_configuration();
+                data.recovery.capability_query_failed();
                 continue;
             };
             data.configuration.width = window.physical_width;
@@ -1895,10 +1895,9 @@ mod tests {
             assert!(test.configurations.lock().unwrap().is_empty());
             assert!(test.needs_configuration());
 
-            test.world
-                .get_mut::<SurfaceData>(test.window)
-                .unwrap()
-                .capabilities_stub = Some(sdr_only);
+            let mut surface = test.world.get_mut::<SurfaceData>(test.window).unwrap();
+            assert!(surface.recovery.needs_recreation());
+            surface.capabilities_stub = Some(sdr_only);
             assert_eq!(test.render_frame().acquisitions, [0, 0, 1]);
             assert_eq!(test.configurations.lock().unwrap().len(), 1);
             assert!(!test.needs_configuration());

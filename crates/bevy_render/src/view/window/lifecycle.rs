@@ -54,9 +54,9 @@ impl SurfaceRecovery {
         self.repair == Repair::Recreate
     }
 
-    /// Keeps acquisition suspended while the current surface's capabilities are unavailable.
-    pub(super) fn retry_configuration(&mut self) {
-        self.repair = Repair::Configure;
+    /// Empty capabilities can mean the native surface was lost.
+    pub(super) fn capability_query_failed(&mut self) {
+        self.repair = Repair::Recreate;
     }
 
     /// Allows acquisition without forgetting a validation failure until a frame succeeds.
