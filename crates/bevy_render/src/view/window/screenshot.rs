@@ -14,14 +14,16 @@ use crate::{
     },
     ExtractSchedule, GpuResourceAppExt, MainWorld, Render, RenderApp, RenderStartup, RenderSystems,
 };
-use alloc::{borrow::Cow, sync::Arc};
+use alloc::{borrow::Cow, collections::VecDeque, sync::Arc};
 use bevy_app::{First, Plugin, Update};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle, RenderAssetUsages};
 use bevy_camera::{ManualTextureViewHandle, NormalizedRenderTarget, RenderTarget};
 use bevy_color::{ColorToPacked, LinearRgba, Srgba};
 use bevy_derive::{Deref, DerefMut};
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{
-    entity::EntityHashMap, message::message_update_system, prelude::*, system::SystemState,
+    component::ComponentIdFor, entity::EntityHashMap, message::message_update_system, prelude::*,
+    system::SystemState,
 };
 use bevy_image::{Image, TextureFormatPixelInfo, ToExtents};
 use bevy_log::{error, info, warn};
@@ -52,6 +54,9 @@ use wgpu::{CommandEncoder, Extent3d, TextureFormat};
 #[reflect(Debug, Event)]
 pub struct ScreenshotCaptured {
     pub entity: Entity,
+    /// The [`FrameCount`] main-world systems saw on the frame the image shows; a deferred
+    /// request names the later frame that captured it.
+    pub frame_count: u32,
     #[deref]
     pub image: Image,
 }
@@ -123,16 +128,26 @@ struct ScreenshotPreparedState {
 }
 
 #[derive(Resource, Deref, DerefMut)]
-pub struct CapturedScreenshots(pub Arc<Mutex<Receiver<(Entity, Image)>>>);
+pub struct CapturedScreenshots(pub Arc<Mutex<Receiver<ScreenshotCaptured>>>);
 
+/// The render targets captured this frame, by the main-world entity of their [`Screenshot`].
 #[derive(Resource, Deref, DerefMut, Default)]
-struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
+pub struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
+
+impl RenderScreenshotTargets {
+    /// Whether a screenshot of `window`, a main-world entity, is captured this frame.
+    pub fn captures_window(&self, window: Entity) -> bool {
+        self.values().any(
+            |target| matches!(target, NormalizedRenderTarget::Window(w) if w.entity() == window),
+        )
+    }
+}
 
 #[derive(Resource, Deref, DerefMut, Default)]
 struct RenderScreenshotsPrepared(EntityHashMap<ScreenshotPreparedState>);
 
 #[derive(Resource, Deref, DerefMut)]
-struct RenderScreenshotsSender(Sender<(Entity, Image)>);
+struct RenderScreenshotsSender(Sender<ScreenshotCaptured>);
 
 /// Saves the captured screenshot to disk at the provided path.
 ///
@@ -252,10 +267,29 @@ pub fn save_to_disk(path: impl AsRef<Path>) -> impl FnMut(On<ScreenshotCaptured>
     }
 }
 
-fn clear_screenshots(mut commands: Commands, captured: Query<Entity, With<Captured>>) {
-    for entity in &captured {
-        commands.entity(entity).despawn();
-    }
+/// Despawns last frame's captured screenshots. The despawn checks for captured entities when it
+/// applies, after every command queued ahead of it in the same flush, so a [`Captured`] queued
+/// earlier in that flush is despawned too. With none present it skips the despawn, which builds
+/// a query each time. Captured entities hidden by any disabling component count too, so a queued
+/// re-enable still has them despawned.
+fn clear_screenshots(mut commands: Commands, captured: ComponentIdFor<Captured>) {
+    let captured = captured.get();
+    commands.queue(move |world: &mut World| {
+        // The component index lists every archetype holding `Captured`, whatever default query
+        // filters would hide.
+        let archetypes = world.archetypes();
+        let any_captured = archetypes
+            .component_index()
+            .get(&captured)
+            .is_some_and(|holding| {
+                holding
+                    .keys()
+                    .any(|&archetype| !archetypes[archetype].is_empty())
+            });
+        if any_captured {
+            world.despawn_all::<With<Captured>>();
+        }
+    });
 }
 
 pub fn trigger_screenshots(
@@ -263,14 +297,15 @@ pub fn trigger_screenshots(
     captured_screenshots: ResMut<CapturedScreenshots>,
 ) {
     let captured_screenshots = captured_screenshots.lock().unwrap();
-    while let Ok((entity, image)) = captured_screenshots.try_recv() {
-        commands.entity(entity).insert(Captured);
-        commands.trigger(ScreenshotCaptured { image, entity });
+    while let Ok(captured) = captured_screenshots.try_recv() {
+        commands.entity(captured.entity).insert(Captured);
+        commands.trigger(captured);
     }
 }
 
 fn extract_screenshots(
     mut targets: ResMut<RenderScreenshotTargets>,
+    prepared: Res<RenderScreenshotsPrepared>,
     mut main_world: ResMut<MainWorld>,
     mut system_state: Local<
         Option<
@@ -282,7 +317,13 @@ fn extract_screenshots(
         >,
     >,
     mut seen_targets: Local<HashSet<NormalizedRenderTarget>>,
+    mut pending: Local<VecDeque<(Entity, NormalizedRenderTarget)>>,
 ) {
+    // Submitted requests belong to asynchronous readback; canceled requests no longer own
+    // observers. All other requests retain their place until preparation succeeds.
+    pending.retain(|(entity, _)| {
+        !prepared.contains_key(entity) && main_world.get::<Screenshot>(*entity).is_some()
+    });
     if system_state.is_none() {
         *system_state = Some(SystemState::new(&mut main_world));
     }
@@ -304,18 +345,15 @@ fn extract_screenshots(
             );
             continue;
         };
-        if seen_targets.contains(&render_target) {
-            warn!(
-                "Duplicate render target for screenshot, skipping entity {}: {:?}",
-                entity, render_target
-            );
-            // If we don't despawn the entity here, it will be captured again in the next frame
-            commands.entity(entity).despawn();
-            continue;
-        }
-        seen_targets.insert(render_target.clone());
-        targets.insert(entity, render_target);
+        pending.push_back((entity, render_target));
         commands.entity(entity).insert(Capturing);
+    }
+
+    // Serve one request per target in arrival order, independent of ECS table row changes.
+    for (entity, target) in pending.iter() {
+        if seen_targets.insert(target.clone()) {
+            targets.insert(*entity, target.clone());
+        }
     }
 
     system_state.apply(&mut main_world);
@@ -324,7 +362,7 @@ fn extract_screenshots(
 fn prepare_screenshots(
     targets: Res<RenderScreenshotTargets>,
     mut prepared: ResMut<RenderScreenshotsPrepared>,
-    window_surfaces: Query<(MainEntity, &SurfaceData)>,
+    window_surfaces: Query<(MainEntity, &ExtractedWindow, &SurfaceData)>,
     render_device: Res<RenderDevice>,
     screenshot_pipeline: Res<ScreenshotToScreenPipeline>,
     pipeline_cache: Res<PipelineCache>,
@@ -338,14 +376,18 @@ fn prepare_screenshots(
         match target {
             NormalizedRenderTarget::Window(window) => {
                 let window = window.entity();
-                let Some((_, surface_data)) = window_surfaces.iter().find(|(e, _)| *e == window)
+                let Some((_, extracted, surface_data)) =
+                    window_surfaces.iter().find(|(e, _, _)| *e == window)
                 else {
                     warn!("Unknown window for screenshot, skipping: {}", window);
                     continue;
                 };
-                let view_format = surface_data
-                    .texture_view_format
-                    .unwrap_or(surface_data.configuration.format);
+                if !extracted.is_drawable(render_device.limits().max_texture_dimension_2d)
+                    || extracted.swap_chain_texture.is_none()
+                {
+                    continue;
+                }
+                let view_format = surface_data.output_format();
                 let size = Extent3d {
                     width: surface_data.configuration.width,
                     height: surface_data.configuration.height,
@@ -558,9 +600,12 @@ impl SpecializedRenderPipeline for ScreenshotToScreenPipeline {
 pub(crate) type SubmitScreenshotCommandsState<'w, 's> =
     Query<'w, 's, (MainEntity, &'s ExtractedWindow)>;
 
-/// Returns `true` if a screenshot is pending this frame.
-pub(crate) fn has_screenshot_targets(world: &World) -> bool {
-    !world.resource::<RenderScreenshotTargets>().is_empty()
+/// Returns whether any screenshot was prepared this frame and needs commands encoded; never in a
+/// render world without screenshot support.
+pub(crate) fn has_screenshot_commands(world: &World) -> bool {
+    world
+        .get_resource::<RenderScreenshotsPrepared>()
+        .is_some_and(|prepared| !prepared.is_empty())
 }
 
 pub(crate) fn submit_screenshot_commands(
@@ -710,6 +755,8 @@ pub(crate) fn collect_screenshots(world: &mut World) {
 
     for (entity, prepared) in prepared.iter() {
         let entity = *entity;
+        // Extraction copies the count after `update_frame_count` advanced it in `Last`.
+        let frame_count = world.resource::<FrameCount>().0.wrapping_sub(1);
         let sender = sender.clone();
         let width = prepared.size.width;
         let height = prepared.size.height;
@@ -752,9 +799,10 @@ pub(crate) fn collect_screenshots(world: &mut World) {
                 result.truncate(initial_row_bytes * height as usize);
             }
 
-            if let Err(e) = sender.send((
+            if let Err(e) = sender.send(ScreenshotCaptured {
                 entity,
-                Image::new(
+                frame_count,
+                image: Image::new(
                     Extent3d {
                         width,
                         height,
@@ -765,11 +813,213 @@ pub(crate) fn collect_screenshots(world: &mut World) {
                     texture_format,
                     RenderAssetUsages::MAIN_WORLD,
                 ),
-            )) {
+            }) {
                 error!("Failed to send screenshot: {}", e);
             }
         };
 
         AsyncComputeTaskPool::get().spawn(finish).detach();
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use bevy_ecs::system::RunSystemOnce;
+
+    #[test]
+    fn a_new_screenshot_does_not_discard_a_request_waiting_for_recovery() {
+        let mut main = MainWorld::default();
+        let window = main.spawn_empty().id();
+        let first = main.spawn(Screenshot::window(window)).id();
+        let mut world = World::new();
+        world.insert_resource(main);
+        world.init_resource::<RenderScreenshotTargets>();
+        world.init_resource::<RenderScreenshotsPrepared>();
+        let mut extraction = Schedule::default();
+        extraction.add_systems(extract_screenshots);
+        extraction.run(&mut world);
+        let second = world
+            .resource_mut::<MainWorld>()
+            .spawn(Screenshot::window(window))
+            .id();
+        extraction.run(&mut world);
+        assert!(world
+            .resource::<MainWorld>()
+            .get::<Screenshot>(first)
+            .is_some());
+        assert!(world
+            .resource::<MainWorld>()
+            .get::<Screenshot>(second)
+            .is_some());
+        let submitted = *world
+            .resource::<RenderScreenshotTargets>()
+            .keys()
+            .next()
+            .unwrap();
+        let waiting = if submitted == first { second } else { first };
+        assert!(world
+            .resource::<MainWorld>()
+            .get::<Capturing>(waiting)
+            .is_some());
+        // Completion removes the submitted request; the other must remain eligible.
+        world
+            .resource_mut::<MainWorld>()
+            .entity_mut(submitted)
+            .despawn();
+        extraction.run(&mut world);
+        assert!(world
+            .resource::<RenderScreenshotTargets>()
+            .contains_key(&waiting));
+    }
+
+    #[test]
+    fn older_screenshots_progress_while_new_requests_keep_arriving() {
+        let mut main = MainWorld::default();
+        let window = main.spawn_empty().id();
+        let first = main.spawn(Screenshot::window(window)).id();
+        let mut world = World::new();
+        world.insert_resource(main);
+        world.init_resource::<RenderScreenshotTargets>();
+        world.init_resource::<RenderScreenshotsPrepared>();
+        let mut extraction = Schedule::default();
+        extraction.add_systems(extract_screenshots);
+        extraction.run(&mut world);
+        let second = world
+            .resource_mut::<MainWorld>()
+            .spawn(Screenshot::window(window))
+            .id();
+        extraction.run(&mut world);
+        assert!(world
+            .resource::<RenderScreenshotTargets>()
+            .contains_key(&first));
+        let mut expected = VecDeque::from([first, second]);
+        for _ in 0..8 {
+            let new = world
+                .resource_mut::<MainWorld>()
+                .spawn(Screenshot::window(window))
+                .id();
+            expected.push_back(new);
+            extraction.run(&mut world);
+            let selected = *world
+                .resource::<RenderScreenshotTargets>()
+                .keys()
+                .next()
+                .unwrap();
+            assert_eq!(Some(selected), expected.pop_front());
+            // Model completion removing its request while new requests keep arriving.
+            world
+                .resource_mut::<MainWorld>()
+                .entity_mut(selected)
+                .despawn();
+        }
+    }
+
+    #[test]
+    fn unprepared_screenshot_is_extracted_again_after_a_suspended_frame() {
+        let mut main = MainWorld::default();
+        let window = main.spawn_empty().id();
+        let request = main.spawn(Screenshot::window(window)).id();
+        let mut world = World::new();
+        world.insert_resource(main);
+        world.init_resource::<RenderScreenshotTargets>();
+        world.init_resource::<RenderScreenshotsPrepared>();
+        let mut extraction = Schedule::default();
+        extraction.add_systems(extract_screenshots);
+        for _ in 0..3 {
+            extraction.run(&mut world);
+            assert!(world
+                .resource::<RenderScreenshotTargets>()
+                .contains_key(&request));
+            assert!(world
+                .resource::<MainWorld>()
+                .get::<Capturing>(request)
+                .is_some());
+        }
+        world
+            .resource_mut::<MainWorld>()
+            .entity_mut(request)
+            .despawn();
+        world.run_system_once(extract_screenshots).unwrap();
+        assert!(world.resource::<RenderScreenshotTargets>().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::{entity_disabling::Disabled, schedule::Schedule};
+
+    #[test]
+    fn clearing_despawns_only_captured_screenshots() {
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(clear_screenshots);
+        let kept = world.spawn_empty().id();
+        schedule.run(&mut world);
+        assert!(world.get_entity(kept).is_ok());
+
+        let captured = world.spawn(Captured).id();
+        schedule.run(&mut world);
+        assert!(world.get_entity(captured).is_err());
+        assert!(world.get_entity(kept).is_ok());
+
+        // A disabled capture re-enabled ahead of the flush is despawned in the same frame.
+        let disabled = world.spawn((Captured, Disabled)).id();
+        let mut reenable = Schedule::default();
+        reenable.add_systems(
+            (
+                move |mut commands: Commands| {
+                    commands.entity(disabled).remove::<Disabled>();
+                },
+                clear_screenshots,
+            )
+                .chain_ignore_deferred(),
+        );
+        reenable.run(&mut world);
+        assert!(world.get_entity(disabled).is_err());
+    }
+
+    /// A disabling component an app registers, beyond Bevy's own.
+    #[derive(Component)]
+    struct Hibernating;
+
+    #[test]
+    fn a_capture_hidden_by_an_app_disabling_component_is_despawned_once_reenabled() {
+        let mut world = World::new();
+        world.register_disabling_component::<Hibernating>();
+        let hidden = world.spawn((Captured, Hibernating)).id();
+        let mut reenable = Schedule::default();
+        reenable.add_systems(
+            (
+                move |mut commands: Commands| {
+                    commands.entity(hidden).remove::<Hibernating>();
+                },
+                clear_screenshots,
+            )
+                .chain_ignore_deferred(),
+        );
+        reenable.run(&mut world);
+        assert!(world.get_entity(hidden).is_err());
+    }
+
+    /// A capture queued earlier in the same flush, while no captured entity exists yet, is
+    /// despawned by that flush's cleanup instead of surviving a frame.
+    #[test]
+    fn a_capture_queued_earlier_in_the_same_flush_is_despawned() {
+        let mut world = World::new();
+        let screenshot = world.spawn_empty().id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                move |mut commands: Commands| {
+                    commands.entity(screenshot).insert(Captured);
+                },
+                clear_screenshots,
+            )
+                .chain_ignore_deferred(),
+        );
+        schedule.run(&mut world);
+        assert!(world.get_entity(screenshot).is_err());
     }
 }

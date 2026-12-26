@@ -172,6 +172,7 @@ unsafe impl<'w, 's, M: Message> SystemParam for PopulatedMessageReader<'w, 's, M
     type Item<'world, 'state> = PopulatedMessageReader<'world, 'state, M>;
     const EXCLUSIVITY: SystemParamExclusivity =
         <MessageReader<'static, 'static, M> as SystemParam>::EXCLUSIVITY;
+    const MAY_APPLY_DEFERRED: bool = false;
 
     fn init_state(world: &mut crate::prelude::World) -> Self::State {
         MessageReader::<M>::init_state(world)

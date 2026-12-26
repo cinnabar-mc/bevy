@@ -11,8 +11,10 @@ use crate::{
 };
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
-use bevy_ecs::system::RunSystemOnce;
+use bevy_ecs::schedule::ScheduleConfigs;
+use bevy_ecs::system::{RunSystemOnce, ScheduleSystem};
 use bevy_log::{debug, info, info_once, warn, warn_once};
+use bevy_math::UVec2;
 use bevy_utils::default;
 use bevy_window::{
     CompositeAlphaMode, DisplayTarget, PresentMode, PrimaryWindow, RawHandleWrapper,
@@ -23,9 +25,15 @@ use wgpu::{
     SurfaceConfiguration, SurfaceTargetUnsafe, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
+mod lifecycle;
 pub mod screenshot;
 
-use screenshot::ScreenshotPlugin;
+pub use lifecycle::window_size_is_valid;
+use lifecycle::{present_frame, replace_surface, SurfaceRecovery};
+
+use screenshot::{RenderScreenshotTargets, ScreenshotPlugin};
+
+use super::{attach_deferred_outputs, DeferredOutput};
 
 pub struct WindowRenderPlugin;
 
@@ -73,10 +81,36 @@ impl Plugin for WindowRenderPlugin {
                     (prepare_windows, prepare_view_display_targets)
                         .chain()
                         .in_set(RenderSystems::PrepareViews),
-                );
+                )
+                .add_systems(Render, deferred_acquisition_systems());
         }
     }
 }
+
+fn deferred_acquisition_systems() -> ScheduleConfigs<ScheduleSystem> {
+    (acquire_deferred_swap_chains, attach_deferred_outputs)
+        .chain()
+        .after(RenderSystems::Prepare)
+        .before(RenderSystems::Render)
+}
+
+/// Opts the render world into acquiring swap chain textures after [`RenderSystems::Prepare`]
+/// instead of in [`RenderSystems::PrepareViews`], so preparing and queuing the frame overlap the
+/// wait for a free texture.
+///
+/// Until [`acquire_deferred_swap_chains`] runs, a [`ViewTarget`](super::ViewTarget) that outputs
+/// to a window has no [`out_texture`](super::ViewTarget::out_texture). Its
+/// [`out_texture_size`](super::ViewTarget::out_texture_size) and
+/// [`out_texture_view_format`](super::ViewTarget::out_texture_view_format) are known, so an app
+/// that enables this must read those while preparing. If no texture can be acquired, the
+/// [`ViewTarget`](super::ViewTarget) is removed before [`RenderSystems::Render`]. As with early
+/// acquisition, a camera with [`ClearColorConfig::None`](bevy_camera::ClearColorConfig::None)
+/// keeps its [`ViewTarget`](super::ViewTarget), without an output.
+///
+/// A window with a pending screenshot still acquires in [`RenderSystems::PrepareViews`], because
+/// a capture is only prepared once its frame can be shown. Bevy never inserts this resource.
+#[derive(Resource, Default)]
+pub struct DeferSwapChainAcquisition;
 
 #[derive(Component)]
 pub struct ExtractedWindow {
@@ -117,6 +151,27 @@ pub struct ExtractedWindow {
 }
 
 impl ExtractedWindow {
+    /// Whether this window fits the device's render-target limits.
+    pub fn is_drawable(&self, max_texture_dimension_2d: u32) -> bool {
+        window_size_is_valid(
+            self.physical_width,
+            self.physical_height,
+            max_texture_dimension_2d,
+        )
+    }
+
+    /// The queue depth to request for this window's surface, before wgpu clamps it.
+    fn requested_frame_latency(&self) -> u32 {
+        self.desired_maximum_frame_latency
+            .map_or(DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY, NonZero::get)
+    }
+
+    /// Releases both retained handles before configuring or replacing a surface.
+    fn clear_swapchain_texture(&mut self) {
+        self.swap_chain_texture_view = None;
+        self.swap_chain_texture = None;
+    }
+
     fn set_swapchain_texture(
         &mut self,
         frame: wgpu::SurfaceTexture,
@@ -141,13 +196,16 @@ impl ExtractedWindow {
     }
 
     pub fn present(&mut self, queue: &RenderQueue) {
-        if let Some(surface_texture) = self.swap_chain_texture.take() {
-            // TODO(clean): winit docs recommends calling pre_present_notify before this.
-            // though `present()` doesn't present the frame, it schedules it to be presented
-            // by wgpu.
-            // https://docs.rs/winit/0.29.9/wasm32-unknown-unknown/winit/window/struct.Window.html#method.pre_present_notify
-            surface_texture.present(queue);
-        }
+        self.present_with(|surface_texture| surface_texture.present(queue));
+    }
+
+    /// Takes this frame's swap chain texture, if any, and hands it to `present`.
+    pub fn present_with(&mut self, present: impl FnOnce(SurfaceTexture)) {
+        present_frame(
+            self.swap_chain_texture.take(),
+            &mut self.needs_initial_present,
+            present,
+        );
     }
 }
 
@@ -177,8 +235,8 @@ fn extract_windows(
         }
 
         let (new_width, new_height) = (
-            window.resolution.physical_width().max(1),
-            window.resolution.physical_height().max(1),
+            window.resolution.physical_width(),
+            window.resolution.physical_height(),
         );
 
         let Ok(mut extracted_window) = extracted_windows.get_mut(render_entity) else {
@@ -206,7 +264,8 @@ fn extract_windows(
             continue;
         };
 
-        extracted_window.color_space_request_changed =
+        // A suspended window can miss several frames of surface configuration.
+        extracted_window.color_space_request_changed |=
             color_space_request_changed(&extracted_window.display_target, &display_target);
         extracted_window.display_target = display_target;
 
@@ -242,6 +301,8 @@ fn extract_windows(
             );
             extracted_window.present_mode = window.present_mode;
         }
+
+        extracted_window.desired_maximum_frame_latency = window.desired_maximum_frame_latency;
     }
 
     // Remove the components instead of despawn the synced render entity here:
@@ -326,9 +387,18 @@ wgpu_wrapper!(struct WgpuSurface(wgpu::Surface<'static>));
 
 #[derive(Component)]
 pub struct SurfaceData {
-    surface: WgpuSurface,
+    surface: Option<WgpuSurface>,
+    recovery: SurfaceRecovery,
     configuration: SurfaceConfiguration,
     texture_view_format: Option<TextureFormat>,
+    /// Whether [`acquire_deferred_swap_chains`] acquires this frame's texture.
+    acquire_deferred: bool,
+    /// Replaces acquisition, which the noop backend cannot do.
+    #[cfg(test)]
+    acquisition_stub: Option<tests::AcquisitionStub>,
+    /// Supplies capabilities for tests on the incompatible noop surface.
+    #[cfg(test)]
+    capabilities_stub: Option<fn() -> wgpu::SurfaceCapabilities>,
     /// The [`SurfaceColorSpace`] the surface is configured for.
     resolved_color_space: SurfaceColorSpace,
     /// The color spaces the surface can provide, refreshed by
@@ -337,6 +407,68 @@ pub struct SurfaceData {
 }
 
 impl SurfaceData {
+    /// The output views get once this frame's deferred texture is acquired.
+    pub(super) fn deferred_output(&self) -> Option<DeferredOutput> {
+        self.acquire_deferred.then(|| DeferredOutput {
+            size: UVec2::new(self.configuration.width, self.configuration.height),
+            view_format: self.output_format(),
+        })
+    }
+
+    /// The window's surface, for capability and display queries.
+    /// Returns no surface while a failed recreation is waiting to be retried.
+    pub fn surface(&self) -> Option<&wgpu::Surface<'static>> {
+        self.surface.as_deref()
+    }
+
+    fn current_texture(&self) -> wgpu::CurrentSurfaceTexture {
+        #[cfg(test)]
+        if let Some(stub) = &self.acquisition_stub {
+            return stub.acquire();
+        }
+        self.surface().unwrap().get_current_texture()
+    }
+
+    /// Whether retained views must be released before the next configuration.
+    pub fn needs_reconfiguration(&self) -> bool {
+        self.recovery.needs_configuration()
+    }
+
+    /// The configuration currently applied to the surface.
+    pub fn configuration(&self) -> &SurfaceConfiguration {
+        &self.configuration
+    }
+
+    /// Whether `window` requests a queue depth other than the configured one. Compares requests,
+    /// so a depth wgpu clamps is not configured again every frame.
+    pub(super) fn frame_latency_changed(&self, window: &ExtractedWindow) -> bool {
+        self.configuration.desired_maximum_frame_latency != window.requested_frame_latency()
+    }
+
+    /// Queries the current surface after any pending replacement.
+    fn capabilities(&self, adapter: &RenderAdapter) -> wgpu::SurfaceCapabilities {
+        #[cfg(test)]
+        if let Some(caps) = self.capabilities_stub {
+            return caps();
+        }
+        self.surface().unwrap().get_capabilities(adapter)
+    }
+
+    /// Whether configuration must release every outstanding output view first.
+    pub(super) fn requires_configuration(&self, window: &ExtractedWindow) -> bool {
+        window.size_changed
+            || window.present_mode_changed
+            || window.color_space_request_changed
+            || self.needs_reconfiguration()
+            || self.frame_latency_changed(window)
+    }
+
+    /// The negotiated output format, including the sRGB view only for SDR.
+    fn output_format(&self) -> TextureFormat {
+        self.texture_view_format
+            .unwrap_or(self.configuration.format)
+    }
+
     fn apply_negotiated(&mut self, negotiated: NegotiatedSurface) {
         self.configuration.format = negotiated.format;
         self.configuration.color_space = negotiated.color_space;
@@ -392,21 +524,20 @@ impl SurfaceData {
     }
 }
 
-/// Returns `true` if `caps` does not list `color_space` for `format`.
-///
-/// [`wgpu::SurfaceColorSpace::Auto`] has no capabilities flag and is never
-/// lost.
+/// Auto formats are listed separately from explicit color space capabilities.
 fn color_space_lost(
     caps: &wgpu::SurfaceCapabilities,
     format: TextureFormat,
     color_space: wgpu::SurfaceColorSpace,
 ) -> bool {
-    color_space
-        .to_color_spaces()
-        .is_some_and(|flag| !caps.color_spaces(format).contains(flag))
+    match color_space.to_color_spaces() {
+        Some(flag) => !caps.color_spaces(format).contains(flag),
+        None => !caps.formats.contains(&format),
+    }
 }
 
-/// (re)configures window surfaces, and obtains a swapchain texture for rendering.
+/// Obtains a swapchain texture for rendering, or leaves that to [`acquire_deferred_swap_chains`]
+/// when [`DeferSwapChainAcquisition`] is present.
 ///
 /// NOTE: `get_current_texture` in `prepare_windows` can take a long time if the GPU workload is
 /// the performance bottleneck. This can be seen in profiles as multiple prepare-set systems all
@@ -430,11 +561,20 @@ fn color_space_lost(
 pub fn prepare_windows(
     mut windows: Query<(MainEntity, &mut ExtractedWindow, Option<&mut SurfaceData>)>,
     render_device: Res<RenderDevice>,
-    render_adapter: Res<RenderAdapter>,
     sorted_cameras: Res<crate::camera::SortedCameras>,
+    defer: Option<Res<DeferSwapChainAcquisition>>,
+    screenshots: Option<Res<RenderScreenshotTargets>>,
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
 ) {
-    for (main_entity, mut window, maybe_surface_data) in &mut windows {
+    for (main_entity, mut window, mut maybe_surface_data) in &mut windows {
+        // A window disabled before its late acquisition still has last frame's decision.
+        if let Some(surface_data) = &mut maybe_surface_data {
+            surface_data.acquire_deferred = false;
+        }
+        if !window.is_drawable(render_device.limits().max_texture_dimension_2d) {
+            window.clear_swapchain_texture();
+            continue;
+        }
         // Skip acquiring a swap-chain texture for windows that no camera
         // targets. This avoids a wasted clear pass in
         // `handle_uncovered_swap_chains` that triggers a DMA-fence fd leak on
@@ -453,6 +593,9 @@ pub fn prepare_windows(
         let Some(mut surface_data) = maybe_surface_data else {
             continue;
         };
+        if surface_data.needs_reconfiguration() || surface_data.surface.is_none() {
+            continue;
+        }
 
         // We didn't present the previous frame, so we can keep using our existing swapchain texture.
         if window.has_swapchain_texture()
@@ -463,82 +606,128 @@ pub fn prepare_windows(
             continue;
         }
 
-        // A recurring issue is hitting `wgpu::SurfaceError::Timeout` on certain Linux
-        // mesa driver implementations. This seems to be a quirk of some drivers.
-        // We'd rather keep panicking when not on Linux mesa, because in those case,
-        // the `Timeout` is still probably the symptom of a degraded unrecoverable
-        // application state.
-        // see https://github.com/bevyengine/bevy/pull/5957
-        // and https://github.com/gfx-rs/wgpu/issues/1218
-        #[cfg(target_os = "linux")]
-        let may_erroneously_timeout = || {
-            bevy_tasks::IoTaskPool::get().scope(|scope| {
-                scope.spawn(async {
-                    render_instance
-                        .enumerate_adapters(wgpu::Backends::VULKAN)
-                        .await
-                        .iter()
-                        .any(|adapter| {
-                            let name = adapter.get_info().name;
-                            name.starts_with("Radeon")
-                                || name.starts_with("AMD")
-                                || name.starts_with("Intel")
-                        })
-                });
-            })[0]
-        };
-
-        let surface = &surface_data.surface;
-        match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(surface_texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
-                window.set_swapchain_texture(surface_texture, surface_data.texture_view_format);
-            }
-            #[cfg(target_os = "linux")]
-            wgpu::CurrentSurfaceTexture::Timeout if may_erroneously_timeout() => {
-                bevy_log::trace!(
-                    "Couldn't get swap chain texture. This is probably a quirk \
-                        of your Linux GPU driver, so it can be safely ignored."
-                );
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                // wgpu reports `Outdated` when the underlying surface changed, which
-                // includes its color spaces.
-                let caps = surface_data.surface.get_capabilities(&render_adapter);
-                if surface_data.renegotiate(&caps, &window.display_target, false) {
-                    window.resolved_color_space = Some(surface_data.resolved_color_space);
-                }
-                let surface = &surface_data.surface;
-                render_device.configure_surface(surface, &surface_data.configuration);
-                let frame = match surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(surface_texture)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => surface_texture,
-                    variant => {
-                        // This is a common occurrence on X11 and Xwayland with NVIDIA drivers
-                        // when opening and resizing the window.
-                        warn!(
-                            "Couldn't get swap chain texture after configuring. Cause: '{variant:?}'"
-                        );
-                        continue;
-                    }
-                };
-                window.set_swapchain_texture(frame, surface_data.texture_view_format);
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {}
-            other => {
-                bevy_log::error!("Couldn't get swap chain texture: {other:?}");
-            }
+        if defer.is_some()
+            && !screenshots
+                .as_ref()
+                .is_some_and(|s| s.captures_window(main_entity))
+        {
+            // Extraction skips a disabled main window, which leaves the view of a presented texture.
+            window.swap_chain_texture_view = None;
+            let format = surface_data.configuration.format;
+            window.swap_chain_texture_format = Some(format);
+            window.swap_chain_texture_view_format = Some(surface_data.output_format());
+            surface_data.acquire_deferred = true;
+            continue;
         }
-        window.swap_chain_texture_format = Some(surface_data.configuration.format);
+
+        acquire_swap_chain_texture(
+            &mut window,
+            &mut surface_data,
+            &render_device,
+            #[cfg(target_os = "linux")]
+            &render_instance,
+        );
     }
 }
 
-pub fn need_surface_configuration(windows: Query<(&ExtractedWindow, Has<SurfaceData>)>) -> bool {
-    for (window, has_surface_data) in &windows {
-        if !has_surface_data
-            || window.size_changed
-            || window.present_mode_changed
-            || window.color_space_request_changed
+/// Acquires the swap chain textures [`prepare_windows`] deferred, at most one per window.
+///
+/// Runs between [`RenderSystems::Prepare`] and [`RenderSystems::Render`], and does nothing unless
+/// [`DeferSwapChainAcquisition`] is present.
+pub fn acquire_deferred_swap_chains(
+    mut windows: Query<(&mut ExtractedWindow, &mut SurfaceData)>,
+    render_device: Res<RenderDevice>,
+    #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
+) {
+    for (mut window, mut surface_data) in &mut windows {
+        if !surface_data.acquire_deferred {
+            continue;
+        }
+        surface_data.acquire_deferred = false;
+        acquire_swap_chain_texture(
+            &mut window,
+            &mut surface_data,
+            &render_device,
+            #[cfg(target_os = "linux")]
+            &render_instance,
+        );
+    }
+}
+
+/// Acquires the window's next swap chain texture, or schedules a repair of its surface.
+fn acquire_swap_chain_texture(
+    window: &mut ExtractedWindow,
+    surface_data: &mut SurfaceData,
+    render_device: &RenderDevice,
+    #[cfg(target_os = "linux")] render_instance: &RenderInstance,
+) {
+    // A recurring issue is hitting `wgpu::SurfaceError::Timeout` on certain Linux
+    // mesa driver implementations. This seems to be a quirk of some drivers.
+    // We'd rather keep panicking when not on Linux mesa, because in those case,
+    // the `Timeout` is still probably the symptom of a degraded unrecoverable
+    // application state.
+    // see https://github.com/bevyengine/bevy/pull/5957
+    // and https://github.com/gfx-rs/wgpu/issues/1218
+    #[cfg(target_os = "linux")]
+    let may_erroneously_timeout = || {
+        bevy_tasks::IoTaskPool::get().scope(|scope| {
+            scope.spawn(async {
+                render_instance
+                    .enumerate_adapters(wgpu::Backends::VULKAN)
+                    .await
+                    .iter()
+                    .any(|adapter| {
+                        let name = adapter.get_info().name;
+                        name.starts_with("Radeon")
+                            || name.starts_with("AMD")
+                            || name.starts_with("Intel")
+                    })
+            });
+        })[0]
+    };
+
+    // Extraction can leave a presented texture's view behind while a window is disabled.
+    window.clear_swapchain_texture();
+    // Acquisition already reports Validation in its result. Capture that error here so
+    // the uncaptured-error handler does not stop rendering before repair can run.
+    // Dropping the guard pops it without waiting on a GPU or browser promise.
+    let validation = render_device
+        .wgpu_device()
+        .push_error_scope(wgpu::ErrorFilter::Validation);
+    let result = surface_data.current_texture();
+    drop(validation);
+    surface_data.recovery.observe(&result);
+    match result {
+        wgpu::CurrentSurfaceTexture::Success(surface_texture)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
+            window.set_swapchain_texture(surface_texture, surface_data.texture_view_format);
+        }
+        #[cfg(target_os = "linux")]
+        wgpu::CurrentSurfaceTexture::Timeout if may_erroneously_timeout() => {
+            bevy_log::trace!(
+                "Couldn't get swap chain texture. This is probably a quirk \
+                    of your Linux GPU driver, so it can be safely ignored."
+            );
+        }
+        result @ (wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Validation) => {
+            // Recovery runs next frame, after attachments and camera outputs are released.
+            warn!("Surface acquisition failed; scheduling repair: {result:?}");
+        }
+        wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Occluded => {}
+        other => {
+            bevy_log::error!("Couldn't get swap chain texture: {other:?}");
+        }
+    }
+    window.swap_chain_texture_format = Some(surface_data.configuration.format);
+}
+
+pub fn need_surface_configuration(
+    windows: Query<(&ExtractedWindow, Option<&SurfaceData>)>,
+    render_device: Res<RenderDevice>,
+) -> bool {
+    for (window, surface) in &windows {
+        if window.is_drawable(render_device.limits().max_texture_dimension_2d)
+            && surface.is_none_or(|surface| surface.requires_configuration(window))
         {
             return true;
         }
@@ -801,6 +990,10 @@ pub fn create_surfaces(
     render_device: Res<RenderDevice>,
 ) {
     for (entity, mut window, handle, mut maybe_surface_data) in &mut windows {
+        if !window.is_drawable(render_device.limits().max_texture_dimension_2d) {
+            window.clear_swapchain_texture();
+            continue;
+        }
         let Some(data) = maybe_surface_data.as_mut() else {
             let surface_target = SurfaceTargetUnsafe::RawHandle {
                 raw_display_handle: Some(handle.get_display_handle()),
@@ -815,6 +1008,10 @@ pub fn create_surfaces(
                     .expect("Failed to create wgpu surface")
             };
             let caps = surface.get_capabilities(&render_adapter);
+            let Some(present_mode) = present_mode(&window, &caps) else {
+                // No SurfaceData yet, so creation will be retried on the next drawable frame.
+                continue;
+            };
             if window.transparent && caps.alpha_modes == [wgpu::CompositeAlphaMode::Opaque] {
                 warn!(
                     "Window {entity} has `transparent: true`, but its surface only supports \
@@ -823,7 +1020,6 @@ pub fn create_surfaces(
                     `VulkanSwapchainKind::DxgiFromVisual`."
                 );
             }
-            let present_mode = present_mode(&window, &caps);
             let negotiated = negotiate_surface_format(&caps, &window.display_target);
             let supported_color_spaces = supported_color_spaces(&caps);
             let texture_view_format = negotiated.texture_view_format();
@@ -834,10 +1030,7 @@ pub fn create_surfaces(
                 height: window.physical_height,
                 usage: TextureUsages::RENDER_ATTACHMENT,
                 present_mode,
-                desired_maximum_frame_latency: window
-                    .desired_maximum_frame_latency
-                    .map(NonZero::<u32>::get)
-                    .unwrap_or(DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY),
+                desired_maximum_frame_latency: window.requested_frame_latency(),
                 alpha_mode: match window.alpha_mode {
                     CompositeAlphaMode::Auto => wgpu::CompositeAlphaMode::Auto,
                     CompositeAlphaMode::Opaque => wgpu::CompositeAlphaMode::Opaque,
@@ -852,45 +1045,68 @@ pub fn create_surfaces(
 
             // `SurfaceData` is inserted through commands, so systems later this
             // frame read the color space from the window.
+            window.color_space_request_changed = false;
             window.resolved_color_space = Some(negotiated.resolved);
             commands.entity(entity).insert(SurfaceData {
-                surface: WgpuSurface::new(surface),
+                surface: Some(WgpuSurface::new(surface)),
+                recovery: SurfaceRecovery::default(),
                 configuration,
                 texture_view_format,
                 resolved_color_space: negotiated.resolved,
                 supported_color_spaces,
+                acquire_deferred: false,
+                #[cfg(test)]
+                acquisition_stub: None,
+                #[cfg(test)]
+                capabilities_stub: None,
             });
             continue;
         };
 
-        if window.size_changed || window.present_mode_changed || window.color_space_request_changed
-        {
-            // normally this is dropped on present but we double check here to be safe as failure to
-            // drop it will cause validation errors in wgpu
-            drop(window.swap_chain_texture.take());
-            #[cfg_attr(
-                target_family = "wasm",
-                expect(clippy::drop_non_drop, reason = "texture views are not drop on wasm")
-            )]
-            drop(window.swap_chain_texture_view.take());
-
+        if data.requires_configuration(&window) {
+            window.clear_swapchain_texture();
+            if data.recovery.needs_recreation() {
+                let result = replace_surface(&mut data.surface, || {
+                    // SAFETY: The extracted handle remains valid, and this system runs on the
+                    // main thread on platforms that require surface creation there.
+                    unsafe {
+                        render_instance.create_surface_unsafe(SurfaceTargetUnsafe::RawHandle {
+                            raw_display_handle: Some(handle.get_display_handle()),
+                            raw_window_handle: handle.get_window_handle(),
+                        })
+                    }
+                    .map(WgpuSurface::new)
+                });
+                if let Err(error) = result {
+                    warn!("Couldn't recreate window surface: {error}");
+                    continue;
+                }
+            }
+            let caps = data.capabilities(&render_adapter);
+            let Some(present_mode) = present_mode(&window, &caps) else {
+                data.recovery.capability_query_failed();
+                continue;
+            };
             data.configuration.width = window.physical_width;
             data.configuration.height = window.physical_height;
-            let caps = data.surface.get_capabilities(&render_adapter);
-            data.configuration.present_mode = present_mode(&window, &caps);
-            data.renegotiate(
-                &caps,
-                &window.display_target,
-                window.color_space_request_changed,
-            );
-            render_device.configure_surface(&data.surface, &data.configuration);
+            data.configuration.desired_maximum_frame_latency = window.requested_frame_latency();
+            data.configuration.present_mode = present_mode;
+            let renegotiate = window.color_space_request_changed || data.needs_reconfiguration();
+            data.renegotiate(&caps, &window.display_target, renegotiate);
+            render_device.configure_surface(data.surface().unwrap(), &data.configuration);
+            data.recovery.configured();
+            window.color_space_request_changed = false;
         }
 
         window.resolved_color_space = Some(data.resolved_color_space);
     }
 }
 
-fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+/// Returns no mode when wgpu reports empty capabilities after a failed query.
+fn present_mode(
+    window: &ExtractedWindow,
+    caps: &wgpu::SurfaceCapabilities,
+) -> Option<wgpu::PresentMode> {
     let present_mode = match window.present_mode {
         PresentMode::Fifo => wgpu::PresentMode::Fifo,
         PresentMode::FifoRelaxed => wgpu::PresentMode::FifoRelaxed,
@@ -919,18 +1135,11 @@ fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> w
     let new_present_mode = fallbacks
         .iter()
         .copied()
-        .find(|fallback| caps.present_modes.contains(fallback))
-        .unwrap_or_else(|| {
-            unreachable!(
-                "Fallback system failed to choose present mode. \
-                            This is a bug. Mode: {:?}, Options: {:?}",
-                window.present_mode, &caps.present_modes
-            );
-        });
+        .find(|fallback| caps.present_modes.contains(fallback))?;
     if new_present_mode != present_mode && fallbacks.contains(&present_mode) {
         info!("PresentMode {present_mode:?} requested but not available. Falling back to {new_present_mode:?}");
     }
-    new_present_mode
+    Some(new_present_mode)
 }
 
 #[cfg(test)]
@@ -952,6 +1161,7 @@ mod tests {
         wgpu::SurfaceCapabilities {
             formats,
             format_capabilities,
+            present_modes: vec![wgpu::PresentMode::Fifo],
             ..Default::default()
         }
     }
@@ -1225,5 +1435,905 @@ mod tests {
             negotiate_override(&scrgb_only(), SurfaceColorSpace::Pq),
             sdr(TextureFormat::Bgra8UnormSrgb)
         );
+    }
+
+    use crate::{
+        batching::gpu_preprocessing::GpuPreprocessingSupport,
+        camera::{
+            CameraMainPassTextureFormats, CameraRenderGraph, ExtractedCamera, SortedCamera,
+            SortedCameras,
+        },
+        render_asset::RenderAssets,
+        render_resource::{Texture, TextureId, TextureViewId},
+        test_utils::create_dummy_renderer,
+        texture::{
+            CachedTexture, ColorAttachment, GpuImage, ManualTextureViews, OutputColorAttachment,
+            TextureCache,
+        },
+        view::{
+            cleanup_view_targets_for_resize, clear_view_attachments, prepare_view_attachments,
+            prepare_view_targets, ExtractedView, MainTargetTextures, Msaa, RetainedViewEntity,
+            ViewTarget, ViewTargetAttachments,
+        },
+    };
+    use alloc::sync::Arc;
+    use bevy_camera::{
+        Camera, CameraMainTextureUsages, ClearColor, ClearColorConfig, RenderTarget,
+    };
+    use bevy_color::LinearRgba;
+    use bevy_ecs::{
+        change_detection::Tick,
+        entity_disabling::Disabled,
+        message::Messages,
+        schedule::{Schedule, ScheduleLabel},
+    };
+    use bevy_extract::MainWorld;
+    use bevy_window::{RawHandleWrapper, WindowRef, WindowWrapper};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use wgpu::rwh::{
+        DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+        RawWindowHandle, WebDisplayHandle, WebWindowHandle, WindowHandle,
+    };
+    use wgpu::{CurrentSurfaceTexture, Extent3d, TextureDescriptor, TextureDimension};
+
+    /// A window handle that is never used to create a surface.
+    struct NoSurface;
+
+    impl HasWindowHandle for NoSurface {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            // SAFETY: the handle is only stored, never dereferenced.
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Web(WebWindowHandle::new(1))) })
+        }
+    }
+
+    impl HasDisplayHandle for NoSurface {
+        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+            // SAFETY: the handle is only stored, never dereferenced.
+            Ok(
+                unsafe {
+                    DisplayHandle::borrow_raw(RawDisplayHandle::Web(WebDisplayHandle::new()))
+                },
+            )
+        }
+    }
+
+    /// A render world holding `render_window`, with a main world whose primary window maps to it.
+    fn worlds_with_primary_window() -> (World, Entity) {
+        let mut render_world = World::new();
+        let render_window = render_world.spawn(PrimaryWindow).id();
+        let mut main_world = World::new();
+        main_world.init_resource::<Messages<WindowClosing>>();
+        main_world.spawn((
+            Window::default(),
+            RawHandleWrapper::new(&WindowWrapper::new(NoSurface)).unwrap(),
+            PrimaryWindow,
+            RenderEntity::from(render_window),
+        ));
+        render_world.insert_resource(MainWorld::default());
+        **render_world.resource_mut::<MainWorld>() = main_world;
+        (render_world, render_window)
+    }
+
+    #[derive(Resource, Default)]
+    struct Inserts(usize);
+
+    /// Every extraction inserts the primary marker, so its insert observers and change detection
+    /// see each frame, as they would with any other extracted component.
+    #[test]
+    fn every_extraction_inserts_the_primary_marker() {
+        use bevy_ecs::{lifecycle::Insert, observer::On};
+
+        let (mut render_world, _) = worlds_with_primary_window();
+        render_world.init_resource::<Inserts>();
+        render_world.add_observer(
+            |_: On<Insert<PrimaryWindow>>, mut inserts: ResMut<Inserts>| {
+                inserts.0 += 1;
+            },
+        );
+        let mut schedule = Schedule::default();
+        schedule.add_systems(extract_windows);
+        schedule.run(&mut render_world);
+        schedule.run(&mut render_world);
+        assert_eq!(render_world.resource::<Inserts>().0, 2);
+    }
+
+    /// A primary marker an earlier command in the same flush removed from the render window is
+    /// given back by that flush's extraction.
+    #[test]
+    fn a_primary_marker_removed_earlier_in_the_same_flush_is_restored() {
+        let (mut render_world, render_window) = worlds_with_primary_window();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                move |mut commands: Commands| {
+                    commands.entity(render_window).remove::<PrimaryWindow>();
+                },
+                extract_windows,
+            )
+                .chain_ignore_deferred(),
+        );
+        schedule.run(&mut render_world);
+
+        assert!(render_world
+            .entity(render_window)
+            .contains::<PrimaryWindow>());
+    }
+
+    fn frame_latency(depth: u32) -> Option<NonZero<u32>> {
+        Some(NonZero::new(depth).unwrap())
+    }
+
+    #[test]
+    fn a_color_space_change_waits_for_surface_configuration() {
+        let (mut render_world, render_window) = worlds_with_primary_window();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(extract_windows);
+        schedule.run(&mut render_world);
+
+        let mut main_world = render_world.resource_mut::<MainWorld>();
+        let mut windows = main_world.query_filtered::<Entity, With<Window>>();
+        let entity = windows.single(&main_world).unwrap();
+        main_world.entity_mut(entity).insert(DisplayTarget {
+            hdr: true,
+            ..default()
+        });
+        schedule.run(&mut render_world);
+        schedule.run(&mut render_world);
+
+        let window = render_world.get::<ExtractedWindow>(render_window).unwrap();
+        assert!(window.color_space_request_changed);
+    }
+
+    /// Extraction follows a live queue depth change, not only the depth the window opened with.
+    #[test]
+    fn a_live_frame_latency_change_is_extracted() {
+        let (mut render_world, render_window) = worlds_with_primary_window();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(extract_windows);
+        schedule.run(&mut render_world);
+
+        let mut main_world = render_world.resource_mut::<MainWorld>();
+        let mut windows = main_world.query::<&mut Window>();
+        windows
+            .single_mut(&mut main_world)
+            .unwrap()
+            .desired_maximum_frame_latency = frame_latency(1);
+        schedule.run(&mut render_world);
+
+        let window = render_world.get::<ExtractedWindow>(render_window).unwrap();
+        assert_eq!(window.desired_maximum_frame_latency, frame_latency(1));
+        assert!(!window.size_changed && !window.present_mode_changed);
+    }
+
+    /// A component registered to hide entities from queries, like `Disabled`.
+    #[derive(Component)]
+    struct CustomDisabled;
+
+    /// A render world with a window configured for a queue depth of 2.
+    struct ConfiguredWindow {
+        world: World,
+        window: Entity,
+        /// Renders to `window`.
+        camera: Entity,
+        /// Disabled and moved to another window, but still holds a view of an old back buffer.
+        retained_camera: Entity,
+        /// The number of old output views still alive at each configuration.
+        configurations: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl ConfiguredWindow {
+        /// The noop backend has no surface capabilities, so it rejects each configuration with an
+        /// error, which is where configurations are recorded.
+        fn new() -> Self {
+            let (instance, adapter, device, _) = create_dummy_renderer();
+            let configurations = Arc::new(Mutex::new(Vec::new()));
+            let recorded = configurations.clone();
+            let output = texture(&device).default_view;
+            let old_output = texture(&device).default_view;
+            let outputs =
+                [&output, &old_output].map(|view| Arc::downgrade(&view.as_core().unwrap()));
+            device.wgpu_device().on_uncaptured_error(Arc::new(move |_| {
+                let live = outputs
+                    .iter()
+                    .filter(|view| view.strong_count() != 0)
+                    .count();
+                recorded.lock().unwrap().push(live);
+            }));
+
+            let handle = RawHandleWrapper::new(&WindowWrapper::new(NoSurface)).unwrap();
+            // SAFETY: the noop backend never uses the handles.
+            let surface = unsafe {
+                instance.create_surface_unsafe(SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(handle.get_display_handle()),
+                    raw_window_handle: handle.get_window_handle(),
+                })
+            }
+            .unwrap();
+
+            let mut world = World::new();
+            world.register_disabling_component::<CustomDisabled>();
+            let main_window = world.spawn_empty().id();
+            let other_main_window = world.spawn_empty().id();
+            let window = world
+                .spawn((
+                    MainEntity::from(main_window),
+                    ExtractedWindow {
+                        physical_width: 4,
+                        physical_height: 4,
+                        present_mode: PresentMode::Fifo,
+                        desired_maximum_frame_latency: frame_latency(2),
+                        swap_chain_texture_view: Some(output.clone()),
+                        swap_chain_texture: None,
+                        swap_chain_texture_format: Some(FORMAT),
+                        swap_chain_texture_view_format: Some(FORMAT),
+                        size_changed: false,
+                        present_mode_changed: false,
+                        alpha_mode: CompositeAlphaMode::Auto,
+                        transparent: false,
+                        display_target: default(),
+                        color_space_request_changed: false,
+                        resolved_color_space: Some(SurfaceColorSpace::Srgb),
+                        needs_initial_present: false,
+                    },
+                    handle,
+                    SurfaceData {
+                        surface: Some(WgpuSurface::new(surface)),
+                        recovery: SurfaceRecovery::default(),
+                        configuration: SurfaceConfiguration {
+                            usage: TextureUsages::RENDER_ATTACHMENT,
+                            format: FORMAT,
+                            width: 4,
+                            height: 4,
+                            present_mode: wgpu::PresentMode::Fifo,
+                            desired_maximum_frame_latency: 2,
+                            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+                            view_formats: vec![],
+                            color_space: wgpu::SurfaceColorSpace::Auto,
+                        },
+                        texture_view_format: None,
+                        supported_color_spaces: SurfaceColorSpaces::EMPTY,
+                        resolved_color_space: SurfaceColorSpace::Srgb,
+                        acquire_deferred: false,
+                        acquisition_stub: None,
+                        capabilities_stub: Some(|| {
+                            caps(vec![FORMAT], vec![fc(FORMAT, Flags::SRGB)])
+                        }),
+                    },
+                ))
+                .id();
+            let current_camera = world.spawn(camera(&device, main_window, output)).id();
+            let retained_camera = world
+                .spawn((camera(&device, other_main_window, old_output), Disabled))
+                .id();
+            world.insert_resource(instance);
+            world.insert_resource(adapter);
+            world.insert_resource(device);
+            Self {
+                world,
+                window,
+                camera: current_camera,
+                retained_camera,
+                configurations,
+            }
+        }
+
+        fn extracted_window(&mut self) -> Mut<'_, ExtractedWindow> {
+            self.world.get_mut(self.window).unwrap()
+        }
+
+        fn needs_configuration(&mut self) -> bool {
+            self.world
+                .run_system_once(need_surface_configuration)
+                .unwrap()
+        }
+
+        /// Runs the two systems in the order [`ViewPlugin`](crate::view::ViewPlugin) gives them.
+        fn configure_surfaces(&mut self) {
+            let mut schedule = Schedule::default();
+            schedule.add_systems((
+                cleanup_view_targets_for_resize.before(create_surfaces),
+                create_surfaces.run_if(need_surface_configuration),
+            ));
+            schedule.run(&mut self.world);
+        }
+
+        fn has_output(&self, camera: Entity) -> bool {
+            let view_target = self.world.get::<ViewTarget>(camera).unwrap();
+            view_target.out_texture().is_some()
+        }
+
+        fn main_textures(&self) -> [TextureId; 4] {
+            let [a, b] = [self.camera, self.retained_camera]
+                .map(|camera| self.world.get::<ViewTarget>(camera).unwrap());
+            [
+                a.main_texture(),
+                a.main_texture_other(),
+                b.main_texture(),
+                b.main_texture_other(),
+            ]
+            .map(Texture::id)
+        }
+    }
+
+    const FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+
+    fn texture(device: &RenderDevice) -> CachedTexture {
+        TextureCache::default().get(
+            device,
+            TextureDescriptor {
+                label: None,
+                size: Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: FORMAT,
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            },
+        )
+    }
+
+    /// A camera targeting `main_window`, with main textures of its own and `output` as its output.
+    fn camera(device: &RenderDevice, main_window: Entity, output: TextureView) -> impl Bundle {
+        let main_texture = Arc::new(AtomicUsize::new(0));
+        (
+            ExtractedCamera {
+                target: RenderTarget::Window(WindowRef::Entity(main_window)).normalize(None),
+                physical_viewport_size: None,
+                physical_target_size: None,
+                viewport: None,
+                schedule: Render.intern(),
+                order: 0,
+                output_mode: default(),
+                msaa_writeback: default(),
+                clear_color: default(),
+                sorted_camera_index_for_target: 0,
+                exposure: 1.0,
+                hdr: false,
+                tonemap_in_shader: false,
+            },
+            ViewTarget {
+                main_textures: MainTargetTextures {
+                    a: ColorAttachment::new(texture(device), None, None, None),
+                    b: ColorAttachment::new(texture(device), None, None, None),
+                    main_texture: main_texture.clone(),
+                },
+                main_texture_format: FORMAT,
+                main_texture,
+                out_texture: Some(OutputColorAttachment::new(output, FORMAT)),
+                deferred_output: None,
+            },
+        )
+    }
+
+    fn surface_added(world: &World, window: Entity) -> Tick {
+        let window = world.entity(window);
+        window.get_change_ticks::<SurfaceData>().unwrap().added
+    }
+
+    /// A queue depth change reconfigures the same surface once and keeps the main textures, after
+    /// releasing every view of the old swap chain, which DXGI requires.
+    #[test]
+    fn a_frame_latency_change_reconfigures_the_surface_in_place() {
+        let mut test = ConfiguredWindow::new();
+        let added = surface_added(&test.world, test.window);
+        let main_textures = test.main_textures();
+        assert!(test.has_output(test.camera) && test.has_output(test.retained_camera));
+        assert!(!test.needs_configuration());
+
+        test.extracted_window().desired_maximum_frame_latency = frame_latency(1);
+        assert!(test.needs_configuration());
+        test.configure_surfaces();
+
+        assert_eq!(*test.configurations.lock().unwrap(), [0]);
+        assert_eq!(test.main_textures(), main_textures);
+        assert!(!test.has_output(test.camera) && !test.has_output(test.retained_camera));
+        assert_eq!(surface_added(&test.world, test.window), added);
+        assert!(test.extracted_window().swap_chain_texture_view.is_none());
+        let surface = test.world.get::<SurfaceData>(test.window).unwrap();
+        let configuration = surface.configuration();
+        assert_eq!(configuration.desired_maximum_frame_latency, 1);
+        assert_eq!((configuration.width, configuration.height), (4, 4));
+        assert!(!test.needs_configuration());
+    }
+
+    #[test]
+    fn a_latency_change_renegotiates_when_the_display_loses_hdr() {
+        let mut test = ConfiguredWindow::new();
+        let hdr = vulkan_hdr_like();
+        let mut surface = test.world.get_mut::<SurfaceData>(test.window).unwrap();
+        surface.apply_negotiated(negotiate_hdr(&hdr));
+        surface.supported_color_spaces = supported_color_spaces(&hdr);
+        surface.capabilities_stub = Some(sdr_only);
+        let mut window = test.extracted_window();
+        window.display_target.hdr = true;
+        window.resolved_color_space = Some(SurfaceColorSpace::Pq);
+        assert!(!test.needs_configuration());
+
+        test.extracted_window().desired_maximum_frame_latency = frame_latency(1);
+        test.configure_surfaces();
+
+        let surface = test.world.get::<SurfaceData>(test.window).unwrap();
+        assert_eq!(surface.configuration.desired_maximum_frame_latency, 1);
+        assert_eq!(
+            surface.configuration.color_space,
+            wgpu::SurfaceColorSpace::Auto
+        );
+        assert_eq!(surface.configuration.format, TextureFormat::Bgra8UnormSrgb);
+        assert_eq!(
+            surface.supported_color_spaces,
+            supported_color_spaces(&sdr_only())
+        );
+        assert_eq!(
+            test.extracted_window().resolved_color_space,
+            Some(SurfaceColorSpace::Srgb)
+        );
+        assert_eq!(*test.configurations.lock().unwrap(), [0]);
+        assert!(!test.needs_configuration());
+    }
+
+    #[test]
+    fn failed_capability_discovery_suspends_acquisition_until_recovery() {
+        for failure in [CurrentSurfaceTexture::Outdated, CurrentSurfaceTexture::Lost] {
+            let mut test =
+                ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+            test.world.init_resource::<DeferSwapChainAcquisition>();
+            let mut surface = test.world.get_mut::<SurfaceData>(test.window).unwrap();
+            surface.recovery.observe(&failure);
+            // The noop surface returns empty capabilities.
+            surface.capabilities_stub = None;
+            let seen = test.render_frame();
+            assert_eq!(seen.acquisitions, [0; 3]);
+            assert!(seen.rendered.is_empty());
+            assert!(test.configurations.lock().unwrap().is_empty());
+            assert!(test.needs_configuration());
+
+            let mut surface = test.world.get_mut::<SurfaceData>(test.window).unwrap();
+            assert!(surface.recovery.needs_recreation());
+            surface.capabilities_stub = Some(sdr_only);
+            assert_eq!(test.render_frame().acquisitions, [0, 0, 1]);
+            assert_eq!(test.configurations.lock().unwrap().len(), 1);
+            assert!(!test.needs_configuration());
+        }
+    }
+
+    /// No disabling component, built in or registered by an app, hides an output from its release.
+    #[test]
+    fn a_frame_latency_change_releases_the_outputs_of_disabled_cameras() {
+        let mut test = ConfiguredWindow::new();
+        let retained_camera = test.retained_camera;
+        test.world.entity_mut(test.camera).insert(CustomDisabled);
+        test.world
+            .entity_mut(retained_camera)
+            .insert(CustomDisabled);
+        test.extracted_window().desired_maximum_frame_latency = frame_latency(1);
+        test.world
+            .run_system_once(cleanup_view_targets_for_resize)
+            .unwrap();
+        assert!(!test.has_output(test.camera));
+        assert!(!test.has_output(retained_camera));
+    }
+
+    /// A depth change waiting on a minimized window leaves outputs alone until it can be applied.
+    #[test]
+    fn a_frame_latency_change_of_a_minimized_window_keeps_outputs() {
+        let mut test = ConfiguredWindow::new();
+        let mut window = test.extracted_window();
+        window.desired_maximum_frame_latency = frame_latency(1);
+        window.physical_width = 0;
+        window.physical_height = 0;
+        assert!(!test.needs_configuration());
+        test.configure_surfaces();
+        assert!(test.has_output(test.camera) && test.has_output(test.retained_camera));
+        assert!(test.configurations.lock().unwrap().is_empty());
+
+        let mut window = test.extracted_window();
+        window.physical_width = 4;
+        window.physical_height = 4;
+        test.configure_surfaces();
+        assert!(!test.has_output(test.camera) && !test.has_output(test.retained_camera));
+        assert_eq!(test.configurations.lock().unwrap().len(), 1);
+    }
+
+    /// A same-frame resize must not find a back buffer held by an inactive or removed camera.
+    #[test]
+    fn camera_extraction_releases_targets_before_surface_configuration() {
+        let mut test = ConfiguredWindow::new();
+        assert!(test.has_output(test.camera) && test.has_output(test.retained_camera));
+        test.extracted_window().size_changed = true;
+
+        let mut main = MainWorld::default();
+        main.spawn((
+            Camera {
+                is_active: false,
+                ..default()
+            },
+            CameraRenderGraph::new(Render),
+            RenderEntity::from(test.camera),
+        ));
+        main.spawn((
+            Camera::default(),
+            RenderEntity::from(test.retained_camera),
+            Disabled,
+        ))
+        .remove::<Camera>();
+        test.world.insert_resource(main);
+        test.world.init_resource::<CameraMainPassTextureFormats>();
+        test.world
+            .init_resource::<crate::view::ManualDisplayTargets>();
+        test.world.init_resource::<GpuPreprocessingSupport>();
+        test.world.init_resource::<ManualTextureViews>();
+        test.world.init_resource::<RenderAssets<GpuImage>>();
+
+        test.world.run_system_once(extract_cameras).unwrap();
+
+        assert!(test.needs_configuration());
+        for entity in [test.camera, test.retained_camera] {
+            let camera = test.world.entity(entity);
+            assert!(!camera.contains::<ExtractedCamera>());
+            assert!(!camera.contains::<ViewTarget>());
+        }
+    }
+
+    /// A resize still rebuilds the view target, also when the queue depth changes with it.
+    #[test]
+    fn a_resize_still_removes_the_view_target() {
+        for depth in [2, 1] {
+            let mut test = ConfiguredWindow::new();
+            let mut window = test.extracted_window();
+            window.size_changed = true;
+            window.desired_maximum_frame_latency = frame_latency(depth);
+            assert!(test.needs_configuration());
+            test.world
+                .run_system_once(cleanup_view_targets_for_resize)
+                .unwrap();
+            assert!(!test.world.entity(test.camera).contains::<ViewTarget>());
+        }
+    }
+
+    /// Counts acquisitions and answers each with `result`.
+    #[derive(Clone)]
+    pub(super) struct AcquisitionStub {
+        count: Arc<AtomicUsize>,
+        result: fn() -> CurrentSurfaceTexture,
+    }
+
+    impl AcquisitionStub {
+        pub(super) fn acquire(&self) -> CurrentSurfaceTexture {
+            self.count.fetch_add(1, Ordering::Relaxed);
+            (self.result)()
+        }
+    }
+
+    /// Stands in for the view of an acquired texture, which only a real surface can create.
+    #[derive(Resource)]
+    struct AcquiredView(TextureView);
+
+    /// What one frame's systems saw of the window and its two cameras.
+    #[derive(Resource, Default)]
+    struct Seen {
+        /// Acquisitions made before `Queue`, before the end of `Prepare` and before `Render`.
+        acquisitions: [usize; 3],
+        /// The size, format and presence of each camera's output while preparing.
+        prepared: Vec<(Option<UVec2>, Option<TextureFormat>, bool)>,
+        /// Each camera's output view while rendering.
+        rendered: Vec<Option<TextureViewId>>,
+    }
+
+    fn count_acquisitions<const PHASE: usize>(
+        surface: Single<&SurfaceData>,
+        mut seen: ResMut<Seen>,
+    ) {
+        let stub = surface.acquisition_stub.as_ref().unwrap();
+        seen.acquisitions[PHASE] = stub.count.load(Ordering::Relaxed);
+    }
+
+    impl ConfiguredWindow {
+        /// Adds a second camera on the window and what preparing both of them reads.
+        fn with_two_prepared_cameras(result: fn() -> CurrentSurfaceTexture) -> Self {
+            let mut test = Self::new();
+            let mut surface = test.world.get_mut::<SurfaceData>(test.window).unwrap();
+            surface.acquisition_stub = Some(AcquisitionStub {
+                count: default(),
+                result,
+            });
+            let device = test.world.resource::<RenderDevice>().clone();
+            let main_window = **test.world.get::<MainEntity>(test.window).unwrap();
+            test.extracted_window().swap_chain_texture_view = None;
+            let second = camera(&device, main_window, texture(&device).default_view);
+            let second = test.world.spawn(second).id();
+            let mut sorted = SortedCameras::default();
+            for (order, entity) in [test.camera, second].into_iter().enumerate() {
+                let mut camera = test.world.entity_mut(entity);
+                camera
+                    .get_mut::<ExtractedCamera>()
+                    .unwrap()
+                    .physical_target_size = Some(UVec2::new(4, 4));
+                camera.insert((
+                    ExtractedView {
+                        retained_view_entity: RetainedViewEntity::new(entity.into(), None, 0),
+                        clip_from_view: default(),
+                        world_from_view: default(),
+                        clip_from_world: None,
+                        target_format: FORMAT,
+                        viewport: default(),
+                        color_grading: default(),
+                        invert_culling: false,
+                    },
+                    CameraMainTextureUsages::default(),
+                    Msaa::Off,
+                ));
+                sorted.0.push(SortedCamera {
+                    entity,
+                    order: order as isize,
+                    target: RenderTarget::Window(WindowRef::Entity(main_window)).normalize(None),
+                    output_mode: default(),
+                });
+            }
+            test.world.insert_resource(sorted);
+            test.world.init_resource::<Seen>();
+            test.world.init_resource::<ViewTargetAttachments>();
+            test.world.init_resource::<ManualTextureViews>();
+            test.world.init_resource::<RenderAssets<GpuImage>>();
+            test.world.init_resource::<TextureCache>();
+            test.world.init_resource::<ClearColor>();
+            test
+        }
+
+        /// Runs the window and view target systems of one frame in the render schedule's sets.
+        fn render_frame(&mut self) -> Seen {
+            let mut schedule = Render::base_schedule();
+            schedule.add_systems((
+                (clear_view_attachments, cleanup_view_targets_for_resize)
+                    .in_set(RenderSystems::PrepareViews)
+                    .before(create_surfaces),
+                create_surfaces
+                    .run_if(need_surface_configuration)
+                    .before(prepare_windows),
+                (
+                    prepare_windows,
+                    prepare_view_attachments,
+                    prepare_view_targets,
+                )
+                    .chain()
+                    .in_set(RenderSystems::PrepareViews),
+                deferred_acquisition_systems(),
+            ));
+            schedule.add_systems((
+                count_acquisitions::<0>.in_set(RenderSystems::Queue),
+                count_acquisitions::<1>.in_set(RenderSystems::PrepareBindGroups),
+                count_acquisitions::<2>.in_set(RenderSystems::Render),
+                (|targets: Query<&ViewTarget>, mut seen: ResMut<Seen>| {
+                    seen.prepared = targets
+                        .iter()
+                        .map(|target| {
+                            (
+                                target.out_texture_size(),
+                                target.out_texture_view_format(),
+                                target.out_texture().is_some(),
+                            )
+                        })
+                        .collect();
+                })
+                .in_set(RenderSystems::PrepareBindGroups),
+                (|view: Option<Res<AcquiredView>>, mut window: Single<&mut ExtractedWindow>| {
+                    if let Some(view) = view {
+                        window.swap_chain_texture_view = Some(view.0.clone());
+                    }
+                })
+                .after(acquire_deferred_swap_chains)
+                .before(attach_deferred_outputs),
+                (|targets: Query<&ViewTarget>, mut seen: ResMut<Seen>| {
+                    seen.rendered = targets
+                        .iter()
+                        .map(|target| target.out_texture().map(TextureView::id))
+                        .collect();
+                })
+                .in_set(RenderSystems::Render),
+            ));
+            schedule.run(&mut self.world);
+            core::mem::take(&mut *self.world.resource_mut::<Seen>())
+        }
+    }
+
+    const DEFERRED_OUTPUT: (Option<UVec2>, Option<TextureFormat>, bool) =
+        (Some(UVec2::new(4, 4)), Some(FORMAT), false);
+
+    /// An HDR surface may use an 8-bit format without an sRGB view.
+    #[test]
+    fn deferred_output_uses_the_negotiated_view_format() {
+        let mut test =
+            ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+        test.world.init_resource::<DeferSwapChainAcquisition>();
+        for target in [
+            pq(TextureFormat::Rgba8Unorm),
+            sdr(TextureFormat::Rgba8Unorm),
+        ] {
+            test.world
+                .get_mut::<SurfaceData>(test.window)
+                .unwrap()
+                .apply_negotiated(target);
+            let expected = target.texture_view_format().unwrap_or(target.format);
+            let seen = test.render_frame();
+            assert_eq!(
+                seen.prepared,
+                [(Some(UVec2::splat(4)), Some(expected), false); 2]
+            );
+            assert_eq!(
+                test.extracted_window().swap_chain_texture_view_format,
+                Some(expected)
+            );
+        }
+    }
+
+    /// Two cameras on a window prepare without its texture, then share the one acquired after.
+    #[test]
+    fn a_deferred_swap_chain_is_acquired_once_after_prepare() {
+        let mut test =
+            ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+        test.world.init_resource::<DeferSwapChainAcquisition>();
+        let view = texture(test.world.resource::<RenderDevice>()).default_view;
+        test.world.insert_resource(AcquiredView(view.clone()));
+
+        let seen = test.render_frame();
+        assert_eq!(seen.acquisitions, [0, 0, 1]);
+        assert_eq!(seen.prepared, [DEFERRED_OUTPUT; 2]);
+        assert_eq!(seen.rendered, [Some(view.id()); 2]);
+
+        // The cameras share one attachment, so only the first to write it clears it.
+        let mut targets = test.world.query::<(&ViewTarget, &ExtractedCamera)>();
+        let clears = targets
+            .iter(&test.world)
+            .map(|(target, _)| target.out_texture_color_attachment(Some(LinearRgba::BLACK)))
+            .filter(|output| matches!(output.as_ref().unwrap().ops.load, wgpu::LoadOp::Clear(_)))
+            .count();
+        assert_eq!(clears, 1);
+    }
+
+    /// Every failed late acquisition schedules the same repair as an early one and stops the
+    /// window's cameras rendering.
+    #[test]
+    fn a_failed_deferred_acquisition_schedules_repair_and_skips_rendering() {
+        bevy_tasks::IoTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        let failures: [(fn() -> CurrentSurfaceTexture, bool, bool); 5] = [
+            (|| CurrentSurfaceTexture::Lost, true, true),
+            (|| CurrentSurfaceTexture::Outdated, true, false),
+            (|| CurrentSurfaceTexture::Validation, true, false),
+            (|| CurrentSurfaceTexture::Timeout, false, false),
+            (|| CurrentSurfaceTexture::Occluded, false, false),
+        ];
+        for (failure, configure, recreate) in failures {
+            let mut test = ConfiguredWindow::with_two_prepared_cameras(failure);
+            test.world.init_resource::<DeferSwapChainAcquisition>();
+            let seen = test.render_frame();
+            assert_eq!(seen.acquisitions, [0, 0, 1]);
+            assert_eq!(seen.prepared, [DEFERRED_OUTPUT; 2]);
+            assert!(seen.rendered.is_empty());
+            let surface = test.world.get::<SurfaceData>(test.window).unwrap();
+            assert_eq!(surface.recovery.needs_configuration(), configure);
+            assert_eq!(surface.recovery.needs_recreation(), recreate);
+        }
+    }
+
+    /// The view of a presented texture, which extraction keeps while the main window is disabled,
+    /// is replaced by the late acquisition.
+    #[test]
+    fn a_deferred_acquisition_replaces_a_stale_view() {
+        let mut test =
+            ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+        test.world.init_resource::<DeferSwapChainAcquisition>();
+        let device = test.world.resource::<RenderDevice>().clone();
+        let view = texture(&device).default_view;
+        test.world.insert_resource(AcquiredView(view.clone()));
+        let mut window = test.extracted_window();
+        window.swap_chain_texture_view = Some(texture(&device).default_view);
+        assert!(window.swap_chain_texture.is_none());
+
+        let seen = test.render_frame();
+        assert_eq!(seen.rendered, [Some(view.id()); 2]);
+        assert_eq!(seen.prepared, [DEFERRED_OUTPUT; 2]);
+        assert_eq!(seen.acquisitions, [0, 0, 1]);
+    }
+
+    /// A presented view cannot keep cameras rendering after a failed early or late acquisition.
+    #[test]
+    fn a_failed_acquisition_drops_a_stale_view() {
+        for deferred in [false, true] {
+            let mut test =
+                ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+            if deferred {
+                test.world.init_resource::<DeferSwapChainAcquisition>();
+            }
+            let stale = texture(test.world.resource::<RenderDevice>()).default_view;
+            let mut window = test.extracted_window();
+            window.swap_chain_texture_view = Some(stale);
+            assert!(window.swap_chain_texture.is_none());
+
+            let seen = test.render_frame();
+            assert!(test.extracted_window().swap_chain_texture_view.is_none());
+            assert!(seen.rendered.is_empty());
+            assert!(!test.world.entity(test.camera).contains::<ViewTarget>());
+            if deferred {
+                assert_eq!(seen.prepared, [DEFERRED_OUTPUT; 2]);
+                assert_eq!(seen.acquisitions, [0, 0, 1]);
+            } else {
+                assert!(seen.prepared.is_empty());
+                assert_eq!(seen.acquisitions, [1, 1, 1]);
+            }
+        }
+    }
+
+    /// A window disabled before its late acquisition does not acquire twice in a later early frame.
+    #[test]
+    fn a_skipped_deferred_acquisition_is_not_carried_into_an_early_frame() {
+        let mut test =
+            ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+        test.world.init_resource::<DeferSwapChainAcquisition>();
+        test.world.run_system_once(prepare_windows).unwrap();
+        test.world.entity_mut(test.window).insert(Disabled);
+        test.world
+            .run_system_once(acquire_deferred_swap_chains)
+            .unwrap();
+
+        test.world.entity_mut(test.window).remove::<Disabled>();
+        test.world.remove_resource::<DeferSwapChainAcquisition>();
+        assert_eq!(test.render_frame().acquisitions, [1, 1, 1]);
+    }
+
+    /// A camera that keeps its main texture still renders into it when the window has no texture.
+    #[test]
+    fn a_failed_deferred_acquisition_keeps_an_uncleared_view_target() {
+        let mut test =
+            ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+        test.world.init_resource::<DeferSwapChainAcquisition>();
+        let mut camera = test.world.get_mut::<ExtractedCamera>(test.camera).unwrap();
+        camera.clear_color = ClearColorConfig::None;
+        assert_eq!(test.render_frame().rendered, [None]);
+        let target = test.world.get::<ViewTarget>(test.camera).unwrap();
+        assert_eq!(target.out_texture_view_format(), None);
+    }
+
+    /// Without the opt-in, and for a window being captured, the texture is acquired before the
+    /// view targets are prepared.
+    #[test]
+    fn a_swap_chain_is_acquired_early_by_default_and_for_screenshots() {
+        for capture in [false, true] {
+            let mut test =
+                ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+            if capture {
+                test.world.init_resource::<DeferSwapChainAcquisition>();
+                let target = test.world.resource::<SortedCameras>().0[0].target.clone();
+                let mut targets = RenderScreenshotTargets::default();
+                targets.insert(test.camera, target.unwrap());
+                test.world.insert_resource(targets);
+            }
+            assert_eq!(test.render_frame().acquisitions, [1, 1, 1]);
+        }
+    }
+
+    /// A queue depth change reconfigures the surface while preparing, before the late acquisition.
+    #[test]
+    fn a_frame_latency_change_precedes_the_deferred_acquisition() {
+        let mut test =
+            ConfiguredWindow::with_two_prepared_cameras(|| CurrentSurfaceTexture::Occluded);
+        test.world.init_resource::<DeferSwapChainAcquisition>();
+        let view = texture(test.world.resource::<RenderDevice>()).default_view;
+        test.world.insert_resource(AcquiredView(view.clone()));
+        test.extracted_window().desired_maximum_frame_latency = frame_latency(1);
+
+        let seen = test.render_frame();
+        assert_eq!(test.configurations.lock().unwrap().len(), 1);
+        assert_eq!(seen.acquisitions, [0, 0, 1]);
+        assert_eq!(seen.prepared, [DEFERRED_OUTPUT; 2]);
+        assert_eq!(seen.rendered, [Some(view.id()); 2]);
+        let surface = test.world.get::<SurfaceData>(test.window).unwrap();
+        assert_eq!(surface.configuration().desired_maximum_frame_latency, 1);
     }
 }

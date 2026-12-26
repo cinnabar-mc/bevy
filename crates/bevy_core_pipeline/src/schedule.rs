@@ -18,8 +18,6 @@ use bevy_ecs::{
     schedule::{InternedScheduleLabel, IntoScheduleConfigs, Schedule, ScheduleLabel, SystemSet},
     system::SystemState,
 };
-#[cfg(feature = "trace")]
-use bevy_log::info_span;
 use bevy_reflect::Reflect;
 use bevy_render::{
     camera::{ExtractedCamera, SortedCameras},
@@ -28,7 +26,10 @@ use bevy_render::{
         CommandEncoderDescriptor, LoadOp, Operations, RenderPassColorAttachment,
         RenderPassDescriptor, StoreOp,
     },
-    renderer::{CurrentView, PendingCommandBuffers, RenderDevice, RenderQueue},
+    renderer::{
+        run_render_schedule, CurrentView, PendingCommandBuffers, RenderDevice, RenderQueue,
+        SerialRenderExecutor,
+    },
     sync_world::MainEntity,
     view::ExtractedWindow,
 };
@@ -60,6 +61,8 @@ impl Core3d {
         use Core3dSystems::*;
 
         let mut schedule = Schedule::new(Self);
+        // Systems run one at a time and share the frame's command encoder.
+        schedule.set_executor(SerialRenderExecutor::new());
 
         schedule.set_build_settings(ScheduleBuildSettings {
             auto_insert_apply_deferred: false,
@@ -99,6 +102,8 @@ impl Core2d {
         use Core2dSystems::*;
 
         let mut schedule = Schedule::new(Self);
+        // Systems run one at a time and share the frame's command encoder.
+        schedule.set_executor(SerialRenderExecutor::new());
 
         schedule.set_build_settings(ScheduleBuildSettings {
             auto_insert_apply_deferred: false,
@@ -111,9 +116,20 @@ impl Core2d {
     }
 }
 
-/// Holds the entity of windows that are a render target for a camera
-#[derive(Resource)]
-struct CameraWindows(EntityHashSet);
+/// The windows that are a render target for a camera, from [`camera_driver`] until
+/// [`handle_uncovered_swap_chains`] takes them.
+///
+/// The resource stays in the render world between frames, so handing the set over each frame
+/// spawns and despawns nothing.
+#[derive(Resource, Default)]
+struct CameraWindows(Option<EntityHashSet>);
+
+/// The windows and the auxiliary views that [`camera_driver`] reads, with query states kept
+/// between frames.
+type CameraDriverQueries = (
+    Query<'static, 'static, (MainEntity, &'static ExtractedWindow)>,
+    Query<'static, 'static, Entity, With<RootNonCameraView>>,
+);
 
 /// A render-world marker component for a view that corresponds to neither a
 /// camera nor a camera-associated shadow map.
@@ -129,20 +145,20 @@ pub struct RootNonCameraView(#[reflect(ignore)] pub InternedScheduleLabel);
 /// schedule. This system iterates over all cameras in the world, executing their associated
 /// rendering schedules defined by the [`bevy_render::camera::CameraRenderGraph`] component.
 ///
-/// After executing all camera schedules, it submits any pending command buffers to the GPU
-/// and clears any swap chains that were not covered by a camera. Users can order any additional
+/// After all camera schedules have run, swap chains that were not covered by a camera are cleared
+/// and every pending command buffer is submitted to the GPU at once. Users can order any additional
 /// operations (e.g. one-off compute passes) before or after this system in the root render
 /// graph schedule.
-pub fn camera_driver(
-    world: &mut World,
-    state: &mut SystemState<Query<(MainEntity, &ExtractedWindow)>>,
-) {
+pub fn camera_driver(world: &mut World, state: &mut SystemState<CameraDriverQueries>) {
     // Gather up all cameras and auxiliary views not associated with a camera.
     let root_views: Vec<_> = {
-        let mut auxiliary_views = world.query_filtered::<Entity, With<RootNonCameraView>>();
+        let auxiliary_views = state
+            .get(world)
+            .map(|(_, auxiliary_views)| auxiliary_views.iter().collect::<Vec<_>>())
+            .unwrap_or_default();
         let sorted = world.resource::<SortedCameras>();
         auxiliary_views
-            .iter(world)
+            .into_iter()
             .map(RootView::Auxiliary)
             .chain(sorted.0.iter().map(|c| RootView::Camera {
                 entity: c.entity,
@@ -203,7 +219,7 @@ pub fn camera_driver(
                 if let Some(NormalizedRenderTarget::Window(window_ref)) = &target {
                     let window_entity = window_ref.entity();
 
-                    if let Ok(windows) = state.get(world)
+                    if let Ok((windows, _)) = state.get(world)
                         && windows
                             .iter()
                             .find(|(e, _)| *e == window_entity)
@@ -235,7 +251,7 @@ pub fn camera_driver(
             let _span =
                 bevy_log::info_span!("camera_schedule", camera = root_view.to_string()).entered();
 
-            world.run_schedule(schedule);
+            run_render_schedule(world, schedule);
         }
     }
     if diagnostics_enabled && !reached_root_camera {
@@ -244,7 +260,7 @@ pub fn camera_driver(
 
     world.remove_resource::<CurrentView>();
 
-    world.insert_resource(CameraWindows(camera_windows));
+    world.get_resource_or_init::<CameraWindows>().0 = Some(camera_windows);
 }
 
 /// A view not associated with any other camera.
@@ -267,34 +283,40 @@ impl Display for RootView {
     }
 }
 
+/// Submits the graph's pending command buffers, in the render frame tail when
+/// [`bevy_render::renderer::frame_tail_submission`] allows it.
 pub(crate) fn submit_pending_command_buffers(
     world: &mut World,
     state: &mut SystemState<(ResMut<PendingCommandBuffers>, Res<RenderQueue>)>,
 ) {
+    let tail_submission = bevy_render::renderer::frame_tail_submission(world);
     let (mut pending, queue) = state.get_mut(world).unwrap();
-    #[cfg(feature = "trace")]
-    let buffer_count = pending.len();
-    let mut buffers = pending.finish().peekable();
-
-    if buffers.peek().is_some() {
-        #[cfg(feature = "trace")]
-        let _span = info_span!("queue_submit", count = buffer_count).entered();
-        queue.submit(buffers);
+    match tail_submission {
+        Some((tail, submission)) => pending.submit_in_tail(&queue, &tail, &submission),
+        None => pending.submit(&queue),
     }
 }
 
-pub(crate) fn handle_uncovered_swap_chains(world: &mut World) {
+pub(crate) fn handle_uncovered_swap_chains(
+    world: &mut World,
+    windows: &mut SystemState<Query<(MainEntity, &ExtractedWindow)>>,
+) {
     let windows_to_clear: Vec<_> = {
         let clear_color = world.resource::<ClearColor>().0.to_linear();
-        let Some(camera_windows) = world.remove_resource::<CameraWindows>() else {
+        let Some(camera_windows) = world
+            .get_resource_mut::<CameraWindows>()
+            .and_then(|mut camera_windows| camera_windows.0.take())
+        else {
+            return;
+        };
+        let Ok(windows) = windows.get(world) else {
             return;
         };
 
-        world
-            .query::<(MainEntity, &ExtractedWindow)>()
-            .iter(world)
+        windows
+            .iter()
             .filter_map(|(window_entity, window)| {
-                if camera_windows.0.contains(&window_entity.entity()) {
+                if camera_windows.contains(&window_entity.entity()) {
                     return None;
                 }
                 let swap_chain_texture = window.swap_chain_texture_view.as_ref()?;
@@ -307,34 +329,92 @@ pub(crate) fn handle_uncovered_swap_chains(world: &mut World) {
         return;
     }
 
-    let render_device = world.resource::<RenderDevice>();
-    let render_queue = world.resource::<RenderQueue>();
+    world.resource_scope(|world, mut pending: Mut<PendingCommandBuffers>| {
+        let encoder = pending.command_encoder(world.resource::<RenderDevice>());
+        for (swap_chain_texture, clear_color) in &windows_to_clear {
+            #[cfg(feature = "trace")]
+            let _span = bevy_log::info_span!("no_camera_clear_pass").entered();
 
-    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor::default());
+            let pass_descriptor = RenderPassDescriptor {
+                label: Some("no_camera_clear_pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: swap_chain_texture,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear((*clear_color).into()),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            };
 
-    for (swap_chain_texture, clear_color) in &windows_to_clear {
-        #[cfg(feature = "trace")]
-        let _span = bevy_log::info_span!("no_camera_clear_pass").entered();
+            encoder.begin_render_pass(&pass_descriptor);
+        }
+    });
+}
 
-        let pass_descriptor = RenderPassDescriptor {
-            label: Some("no_camera_clear_pass"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: swap_chain_texture,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations {
-                    load: LoadOp::Clear((*clear_color).into()),
-                    store: StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::schedule::Schedule;
 
-        encoder.begin_render_pass(&pass_descriptor);
+    #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+    struct AuxiliaryView;
+
+    #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+    struct Frame;
+
+    #[derive(Resource, Default)]
+    struct Runs(usize);
+
+    #[derive(Component)]
+    struct Marker;
+
+    fn frame_world() -> (World, Schedule) {
+        let mut world = World::new();
+        world.init_resource::<SortedCameras>();
+        world.init_resource::<ClearColor>();
+        world.init_resource::<Runs>();
+        let mut auxiliary = Schedule::new(AuxiliaryView);
+        auxiliary.add_systems(|mut runs: ResMut<Runs>| runs.0 += 1);
+        world.add_schedule(auxiliary);
+        let mut frame = Schedule::new(Frame);
+        frame.add_systems((camera_driver, handle_uncovered_swap_chains).chain());
+        (world, frame)
     }
 
-    render_queue.submit([encoder.finish()]);
+    #[test]
+    fn auxiliary_views_spawned_between_frames_are_driven() {
+        let (mut world, mut frame) = frame_world();
+        frame.run(&mut world);
+        assert_eq!(world.resource::<Runs>().0, 0);
+        world.spawn(RootNonCameraView(AuxiliaryView.intern()));
+        frame.run(&mut world);
+        assert_eq!(world.resource::<Runs>().0, 1);
+        // A view in a new archetype is found too.
+        world.spawn((RootNonCameraView(AuxiliaryView.intern()), Marker));
+        frame.run(&mut world);
+        assert_eq!(world.resource::<Runs>().0, 3);
+    }
+
+    #[test]
+    fn camera_windows_are_handed_over_once_per_frame() {
+        let (mut world, mut frame) = frame_world();
+        frame.run(&mut world);
+        assert!(world.resource::<CameraWindows>().0.is_none());
+        let entities = world.entities().count_spawned();
+        for _ in 0..3 {
+            frame.run(&mut world);
+            assert!(world.resource::<CameraWindows>().0.is_none());
+        }
+        assert_eq!(
+            world.entities().count_spawned(),
+            entities,
+            "the hand-off leaves the render world's entities alone"
+        );
+    }
 }

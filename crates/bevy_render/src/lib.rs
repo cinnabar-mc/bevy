@@ -120,7 +120,10 @@ use crate::{
     mesh::{MeshRenderAssetPlugin, RenderMesh},
     render_asset::prepare_assets,
     render_resource::{PipelineCache, SparseBufferPlugin},
-    renderer::{render_system, RenderAdapterInfo, RenderGraph},
+    renderer::{
+        encode_screenshot_and_readback_commands, render_system, RenderAdapterInfo, RenderGraph,
+        RenderGraphSystems,
+    },
     settings::{RenderCreation, WgpuLimits},
     storage::StoragePlugin,
     texture::TexturePlugin,
@@ -434,6 +437,7 @@ impl Plugin for RenderPlugin {
             render_app.init_resource::<RenderScheduleOrder>();
             render_app.init_resource::<RenderAssetBytesPerFrameLimiter>();
             render_app.init_gpu_resource::<renderer::PendingCommandBuffers>();
+            render_app.init_resource::<renderer::FrameSubmission>();
             render_app.insert_resource(sender);
             render_app.insert_resource(asset_server);
             render_app.insert_resource(RenderState::Initializing);
@@ -455,6 +459,10 @@ impl Plugin for RenderPlugin {
             render_app.init_resource::<AppFunctionRegistry>();
 
             render_app.add_schedule(RenderGraph::base_schedule());
+            render_app.add_systems(
+                RenderGraph,
+                encode_screenshot_and_readback_commands.in_set(RenderGraphSystems::Submit),
+            );
 
             render_app.init_schedule(RenderStartup);
             render_app
@@ -473,8 +481,12 @@ impl Plugin for RenderPlugin {
                         .chain()
                         .in_set(RenderSystems::Render),
                     reset_render_asset_bytes_per_frame.in_set(RenderSystems::Cleanup),
+                    renderer::run_frame_tail
+                        .in_set(RenderSystems::PostCleanup)
+                        .run_if(not(resource_exists::<renderer::FrameTailOnRenderThread>)),
                 ),
             );
+            render_app.init_resource::<renderer::RenderFrameTail>();
         }
     }
 
@@ -517,7 +529,7 @@ fn renderer_is_ready(state: Res<RenderState>) -> bool {
 fn run_render_schedule(world: &mut World) {
     world.resource_scope(|world, order: Mut<RenderScheduleOrder>| {
         for &label in &order.labels {
-            let _ = world.try_run_schedule(label);
+            let _ = renderer::try_run_render_schedule(world, label);
         }
     });
 }

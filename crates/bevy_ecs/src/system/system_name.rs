@@ -56,6 +56,7 @@ unsafe impl SystemParam for SystemName {
     type State = ();
     type Item<'w, 's> = SystemName;
     const EXCLUSIVITY: SystemParamExclusivity = SystemParamExclusivity::Never;
+    const MAY_APPLY_DEFERRED: bool = false;
 
     fn init_state(_world: &mut World) -> Self::State {}
 

@@ -1,5 +1,8 @@
 use crate::{
-    change_detection::{AtomicSummaryTick, CheckChangeTicks, ComponentTicks, MaybeLocation, Tick},
+    change_detection::{
+        AtomicSummaryTick, CheckChangeTicks, ComponentTickPointers, ComponentTicks, MaybeLocation,
+        Tick,
+    },
     component::ComponentInfo,
     storage::{blob_array::BlobArray, thin_array_ptr::ThinArrayPtr, TableRow},
 };
@@ -464,6 +467,28 @@ impl Column {
     #[inline]
     pub unsafe fn get_data_unchecked(&self, row: TableRow) -> Ptr<'_> {
         self.data.get_unchecked(row.index())
+    }
+
+    /// Returns the row's tick pointers with the provenance of their backing arrays.
+    ///
+    /// # Safety
+    /// `row` must be in bounds for this column.
+    #[inline]
+    pub(crate) unsafe fn get_tick_pointers_unchecked(
+        &self,
+        row: TableRow,
+    ) -> ComponentTickPointers {
+        // SAFETY: All tick arrays cover the same rows, including the optional caller locations.
+        unsafe {
+            ComponentTickPointers {
+                added: self.added_ticks.get_ptr_unchecked(row.index()),
+                changed: self.changed_ticks.get_ptr_unchecked(row.index()),
+                changed_by: self
+                    .changed_by
+                    .as_ref()
+                    .map(|locations| locations.get_ptr_unchecked(row.index())),
+            }
+        }
     }
 
     /// Fetches the calling location that last changed the value at `row`.

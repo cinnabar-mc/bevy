@@ -121,6 +121,9 @@ weak-table = "0.4"
 tracing = "0.1"
 static_assertions = "1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
 [dev-dependencies]
 proptest = "1"
 proptest-derive = "0.8"
@@ -128,6 +131,7 @@ proptest-derive = "0.8"
 wgpu = { version = "31", default-features = false, features = ["noop"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+async-lock = { version = "3.0", default-features = false }
 spin_sleep = "1.3"
 
 [target.'cfg(all(target_family = "wasm", target_feature = "atomics"))'.dependencies]

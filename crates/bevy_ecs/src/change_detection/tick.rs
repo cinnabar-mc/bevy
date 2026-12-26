@@ -6,6 +6,7 @@ use core::{
     cell::UnsafeCell,
     fmt::{self, Debug, Formatter},
     panic::Location,
+    ptr::NonNull,
 };
 
 use crate::change_detection::{MaybeLocation, MAX_CHANGE_AGE, MAX_SUMMARY_AGE};
@@ -265,6 +266,14 @@ impl CheckChangeTicks {
     pub fn present_tick(self) -> Tick {
         self.0
     }
+}
+
+/// Allocation-derived pointers to a row's ticks. References borrowed for one access
+/// cannot be cached across writes through the owning column.
+pub(crate) struct ComponentTickPointers {
+    pub(crate) added: NonNull<UnsafeCell<Tick>>,
+    pub(crate) changed: NonNull<UnsafeCell<Tick>>,
+    pub(crate) changed_by: MaybeLocation<NonNull<UnsafeCell<&'static Location<'static>>>>,
 }
 
 /// Interior-mutable access to the [`Tick`]s of a single component or resource.

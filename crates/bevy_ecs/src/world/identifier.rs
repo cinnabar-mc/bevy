@@ -66,6 +66,7 @@ unsafe impl SystemParam for WorldId {
     type State = ();
 
     type Item<'world, 'state> = WorldId;
+    const MAY_APPLY_DEFERRED: bool = false;
 
     const EXCLUSIVITY: SystemParamExclusivity = SystemParamExclusivity::Never;
 
