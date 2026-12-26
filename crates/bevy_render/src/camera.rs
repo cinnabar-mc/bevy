@@ -12,10 +12,10 @@ use crate::{
     view::{
         ColorGrading, ExtractedView, ExtractedWindow, Msaa, NoIndirectDrawing,
         RenderExtractedVisibleEntities, RenderVisibleEntities, RenderVisibleEntitiesClass,
-        ResolvedCompositingSpace, RetainedViewEntity, ViewUniformOffset,
+        ResolvedCompositingSpace, RetainedViewEntity, ViewTarget, ViewUniformOffset,
         VisibilityExtractionSystemParam,
     },
-    Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+    Extract, ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
 };
 
 use bevy_app::{App, Plugin, PostStartup, PostUpdate};
@@ -499,6 +499,7 @@ pub fn extract_cameras(
         )>,
     >,
     mut removed_cameras: Extract<RemovedComponents<Camera>>,
+    main_world: Res<MainWorld>,
     primary_window: Extract<Query<Entity, With<PrimaryWindow>>>,
     manual_texture_views: Res<ManualTextureViews>,
     images: Res<RenderAssets<GpuImage>>,
@@ -516,7 +517,8 @@ pub fn extract_cameras(
             continue;
         }
 
-        let Ok(render_entity) = visibility_extraction_system_param.mapper.get(entity) else {
+        // A disabled entity can still own a render camera even when visibility queries skip it.
+        let Some(render_entity) = main_world.get::<RenderEntity>(entity) else {
             // Entity despawned.
             continue;
         };
@@ -531,6 +533,8 @@ pub fn extract_cameras(
     type ExtractedCameraComponents = (
         ExtractedCamera,
         ExtractedView,
+        // Resize cleanup cannot find the old swap chain view once ExtractedCamera is gone.
+        ViewTarget,
         ResolvedCompositingSpace,
         TemporalJitter,
         MipBias,

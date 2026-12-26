@@ -742,7 +742,11 @@ fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> w
 mod tests {
     use super::*;
     use crate::{
-        camera::{ExtractedCamera, SortedCamera, SortedCameras},
+        batching::gpu_preprocessing::GpuPreprocessingSupport,
+        camera::{
+            CameraMainPassTextureFormats, CameraRenderGraph, ExtractedCamera, SortedCamera,
+            SortedCameras,
+        },
         render_asset::RenderAssets,
         render_resource::{Texture, TextureId, TextureViewId},
         test_utils::create_dummy_renderer,
@@ -757,7 +761,9 @@ mod tests {
         },
     };
     use alloc::sync::Arc;
-    use bevy_camera::{CameraMainTextureUsages, ClearColor, ClearColorConfig, RenderTarget};
+    use bevy_camera::{
+        Camera, CameraMainTextureUsages, ClearColor, ClearColorConfig, RenderTarget,
+    };
     use bevy_color::LinearRgba;
     use bevy_ecs::{
         change_detection::Tick,
@@ -1147,6 +1153,44 @@ mod tests {
         test.configure_surfaces();
         assert!(!test.has_output(test.camera) && !test.has_output(test.retained_camera));
         assert_eq!(test.configurations.lock().unwrap().len(), 1);
+    }
+
+    /// A same-frame resize must not find a back buffer held by an inactive or removed camera.
+    #[test]
+    fn camera_extraction_releases_targets_before_surface_configuration() {
+        let mut test = ConfiguredWindow::new();
+        assert!(test.has_output(test.camera) && test.has_output(test.retained_camera));
+        test.extracted_window().size_changed = true;
+
+        let mut main = MainWorld::default();
+        main.spawn((
+            Camera {
+                is_active: false,
+                ..default()
+            },
+            CameraRenderGraph::new(Render),
+            RenderEntity::from(test.camera),
+        ));
+        main.spawn((
+            Camera::default(),
+            RenderEntity::from(test.retained_camera),
+            Disabled,
+        ))
+        .remove::<Camera>();
+        test.world.insert_resource(main);
+        test.world.init_resource::<CameraMainPassTextureFormats>();
+        test.world.init_resource::<GpuPreprocessingSupport>();
+        test.world.init_resource::<ManualTextureViews>();
+        test.world.init_resource::<RenderAssets<GpuImage>>();
+
+        test.world.run_system_once(extract_cameras).unwrap();
+
+        assert!(test.needs_configuration());
+        for entity in [test.camera, test.retained_camera] {
+            let camera = test.world.entity(entity);
+            assert!(!camera.contains::<ExtractedCamera>());
+            assert!(!camera.contains::<ViewTarget>());
+        }
     }
 
     /// A resize still rebuilds the view target, also when the queue depth changes with it.
