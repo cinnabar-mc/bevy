@@ -5,7 +5,6 @@ use crate::renderer::{wgpu_wrapper, RenderDevice};
 use alloc::borrow::Cow;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::change_detection::Tick;
-use bevy_ecs::component::ComponentId;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::{QueryData, QueryFilter, QueryState};
 use bevy_ecs::system::{
@@ -343,7 +342,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> ViewQuery<'w, 's, D, F> {
 }
 
 pub struct ViewQueryState<D: QueryData, F: QueryFilter> {
-    resource_id: ComponentId,
+    resource_state: <Res<'static, CurrentView> as SystemParam>::State,
     query_state: QueryState<D, F>,
 }
 
@@ -355,10 +354,11 @@ unsafe impl<'a, D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
     type State = ViewQueryState<D, F>;
     type Item<'w, 's> = ViewQuery<'w, 's, D, F>;
     const EXCLUSIVITY: SystemParamExclusivity = SystemParamExclusivity::Never;
+    const MAY_APPLY_DEFERRED: bool = false;
 
     fn init_state(world: &mut World) -> Self::State {
         ViewQueryState {
-            resource_id: Res::<CurrentView>::init_state(world),
+            resource_state: Res::<CurrentView>::init_state(world),
             query_state: Query::init_state(world),
         }
     }
@@ -368,7 +368,7 @@ unsafe impl<'a, D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
         system_meta: &mut SystemMeta,
         system_access: &mut SystemAccess,
     ) -> Result<(), SystemParamAccessConflict> {
-        Res::<CurrentView>::init_access(&state.resource_id, system_meta, system_access)?;
+        Res::<CurrentView>::init_access(&state.resource_state, system_meta, system_access)?;
         Query::init_access(&state.query_state, system_meta, system_access)?;
         Ok(())
     }
@@ -382,7 +382,12 @@ unsafe impl<'a, D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
         // SAFETY: We have registered resource read access in init_access
         let current_view = unsafe {
-            Res::<CurrentView>::get_param(&mut state.resource_id, system_meta, world, change_tick)
+            Res::<CurrentView>::get_param(
+                &mut state.resource_state,
+                system_meta,
+                world,
+                change_tick,
+            )
         }
         .map_err(|_| {
             SystemParamValidationError::skipped::<Self>("CurrentView resource not present")
