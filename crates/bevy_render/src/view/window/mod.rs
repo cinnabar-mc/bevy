@@ -192,12 +192,7 @@ impl ExtractedWindow {
         #[cfg(target_os = "windows")]
         let frame = {
             let mut frame = frame;
-            if matches!(
-                surface.configuration.present_mode,
-                wgpu::PresentMode::Immediate | wgpu::PresentMode::Mailbox
-            ) {
-                frame.presenter = surface.surface.clone();
-            }
+            frame._surface = surface.surface.clone();
             frame
         };
         self.swap_chain_texture = Some(frame);
@@ -440,20 +435,11 @@ impl SurfaceData {
         })
     }
 
-    /// Retire a dispatched frame without acquiring another drawable.
-    #[cfg(target_os = "windows")]
-    pub(crate) fn wait_for_present(&self) {
-        if let Some(owner) = &self.surface {
-            owner.wait_for_present();
-        }
-    }
-
     /// The window's surface, for capability and display queries.
     /// Returns no surface while a failed recreation is waiting to be retried.
     pub fn surface(&self) -> Option<&wgpu::Surface<'static>> {
         #[cfg(target_os = "windows")]
         {
-            self.wait_for_present();
             self.surface.as_ref().map(|owner| &owner.surface)
         }
         #[cfg(not(target_os = "windows"))]
@@ -611,11 +597,6 @@ pub fn prepare_windows(
             surface_data.acquire_deferred = false;
         }
         if !window.is_drawable(render_device.limits().max_texture_dimension_2d) {
-            // Minimized windows skip create_surfaces and may not acquire again.
-            #[cfg(target_os = "windows")]
-            if let Some(data) = &maybe_surface_data {
-                data.wait_for_present();
-            }
             window.clear_swapchain_texture();
             continue;
         }
@@ -1108,9 +1089,6 @@ pub fn create_surfaces(
         };
 
         if data.requires_configuration(&window) {
-            // A lost swap chain is replaced before the next surface() access.
-            #[cfg(target_os = "windows")]
-            data.wait_for_present();
             window.clear_swapchain_texture();
             if data.recovery.needs_recreation() {
                 let result = replace_surface(&mut data.surface, || {

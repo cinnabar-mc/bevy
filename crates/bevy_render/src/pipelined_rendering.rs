@@ -48,7 +48,7 @@ pub struct RenderAppChannels {
 #[derive(Debug)]
 struct RenderProgress {
     base: Instant,
-    /// Held from before handoff through frame-tail dispatch, even while extraction runs.
+    /// Held from before handoff through the final present, even while extraction runs.
     tail: async_lock::Mutex<()>,
     /// Nanoseconds after `base` at which the current render update started; 0 while the render
     /// thread holds no render app.
@@ -193,27 +193,12 @@ impl RenderAppChannels {
         if self.pending_app.get().is_none() {
             let render_app = self.recv_for_extraction().await?;
             if self.progress.tail.try_lock().is_some() {
-                return Some(Self::finish_present(render_app));
+                return Some(render_app);
             }
             *self.pending_app.get() = Some(Box::new(render_app));
         }
         drop(self.progress.tail.lock().await);
-        self.pending_app
-            .get()
-            .take()
-            .map(|app| Self::finish_present(*app))
-    }
-
-    /// Shutdown receives the app after tail dispatch. Include disabled windows
-    /// whose last present may have no subsequent acquisition to wait for it.
-    fn finish_present(app: SubApp) -> SubApp {
-        #[cfg(target_os = "windows")]
-        for entity in app.world().iter_entities() {
-            if let Some(data) = entity.get::<crate::view::SurfaceData>() {
-                data.wait_for_present();
-            }
-        }
-        app
+        self.pending_app.get().take().map(|app| *app)
     }
 
     /// Extraction needs the world back but can overlap the previous frame's presentation.

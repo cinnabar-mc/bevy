@@ -14,8 +14,7 @@ pub(super) type FrameCallbacks = SmallVec<[Box<dyn FnOnce() + Send>; 8]>;
 ///
 /// With `PipelinedRenderingPlugin` the render thread runs the queue after handing the app back,
 /// overlapping the next extraction. Otherwise [`run_frame_tail`] runs it at the end of the render
-/// schedule. The queue runs in order before the next render schedule starts. A Windows
-/// Vulkan present dispatched by the tail can continue until the next surface access.
+/// schedule. Presentation finishes in queue order before the next render schedule starts.
 #[derive(Resource, Clone, Default)]
 pub struct RenderFrameTail(Arc<Mutex<FrameCallbacks>>);
 
