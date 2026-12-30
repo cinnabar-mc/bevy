@@ -6,7 +6,7 @@ mod custom_cursor;
 #[cfg(feature = "custom_cursor")]
 pub use custom_cursor::*;
 
-use crate::{converters::convert_system_cursor_icon, state::WinitAppRunnerState, WINIT_WINDOWS};
+use crate::{converters::convert_system_cursor_icon, WINIT_WINDOWS};
 use bevy_app::{App, Last, Plugin};
 #[cfg(feature = "custom_cursor")]
 use bevy_asset::Assets;
@@ -57,55 +57,57 @@ pub enum CursorSource {
 #[derive(Component, Debug)]
 pub struct PendingCursor(pub Option<CursorSource>);
 
-impl WinitAppRunnerState {
-    pub(crate) fn update_cursors(
-        &mut self,
-        #[cfg(feature = "custom_cursor")] event_loop: &ActiveEventLoop,
-    ) {
-        #[cfg(feature = "custom_cursor")]
-        let mut windows_state: SystemState<(
-            ResMut<WinitCustomCursorCache>,
-            Query<(Entity, &mut PendingCursor), Changed<PendingCursor>>,
-        )> = SystemState::new(self.world_mut());
-        #[cfg(feature = "custom_cursor")]
-        let (mut cursor_cache, mut windows) = windows_state.get_mut(self.world_mut()).unwrap();
-        #[cfg(not(feature = "custom_cursor"))]
-        let mut windows_state: SystemState<(
-            Query<(Entity, &mut PendingCursor), Changed<PendingCursor>>,
-        )> = SystemState::new(self.world_mut());
-        #[cfg(not(feature = "custom_cursor"))]
-        let (mut windows,) = windows_state.get_mut(self.world_mut()).unwrap();
+type PendingCursors = Query<'static, 'static, (Entity, &'static mut PendingCursor)>;
 
-        WINIT_WINDOWS.with_borrow(|winit_windows| {
-            for (entity, mut pending_cursor) in windows.iter_mut() {
-                let Some(winit_window) = winit_windows.get_window(entity) else {
-                    continue;
-                };
-                let Some(pending_cursor) = pending_cursor.0.take() else {
-                    continue;
-                };
+#[cfg(feature = "custom_cursor")]
+pub(crate) type CursorState =
+    SystemState<(ResMut<'static, WinitCustomCursorCache>, PendingCursors)>;
+#[cfg(not(feature = "custom_cursor"))]
+pub(crate) type CursorState = SystemState<(PendingCursors,)>;
 
-                let final_cursor: winit::window::Cursor = match pending_cursor {
-                    #[cfg(feature = "custom_cursor")]
-                    CursorSource::CustomCached(cache_key) => {
-                        let Some(cached_cursor) = cursor_cache.0.get(&cache_key) else {
-                            tracing::error!("Cursor should have been cached, but was not found");
-                            continue;
-                        };
-                        cached_cursor.clone().into()
-                    }
-                    #[cfg(feature = "custom_cursor")]
-                    CursorSource::Custom((cache_key, cursor)) => {
-                        let custom_cursor = event_loop.create_custom_cursor(cursor);
-                        cursor_cache.0.insert(cache_key, custom_cursor.clone());
-                        custom_cursor.into()
-                    }
-                    CursorSource::System(system_cursor) => system_cursor.into(),
-                };
-                winit_window.set_cursor(final_cursor);
+/// Consume pending icons only once the native window exists, including late creation.
+pub(crate) fn apply_cursors(
+    state: &mut CursorState,
+    world: &mut World,
+    #[cfg(feature = "custom_cursor")] event_loop: &ActiveEventLoop,
+) {
+    #[cfg(feature = "custom_cursor")]
+    let (mut cursor_cache, mut windows) = state.get_mut(world).unwrap();
+    #[cfg(not(feature = "custom_cursor"))]
+    let (mut windows,) = state.get_mut(world).unwrap();
+
+    WINIT_WINDOWS.with_borrow(|winit_windows| {
+        for (entity, mut pending_cursor) in windows.iter_mut() {
+            if pending_cursor.0.is_none() {
+                continue;
             }
-        });
-    }
+            let Some(winit_window) = winit_windows.get_window(entity) else {
+                continue;
+            };
+            let Some(pending_cursor) = pending_cursor.0.take() else {
+                continue;
+            };
+
+            let final_cursor: winit::window::Cursor = match pending_cursor {
+                #[cfg(feature = "custom_cursor")]
+                CursorSource::CustomCached(cache_key) => {
+                    let Some(cached_cursor) = cursor_cache.0.get(&cache_key) else {
+                        tracing::error!("Cursor should have been cached, but was not found");
+                        continue;
+                    };
+                    cached_cursor.clone().into()
+                }
+                #[cfg(feature = "custom_cursor")]
+                CursorSource::Custom((cache_key, cursor)) => {
+                    let custom_cursor = event_loop.create_custom_cursor(cursor);
+                    cursor_cache.0.insert(cache_key, custom_cursor.clone());
+                    custom_cursor.into()
+                }
+                CursorSource::System(system_cursor) => system_cursor.into(),
+            };
+            winit_window.set_cursor(final_cursor);
+        }
+    });
 }
 
 fn update_cursors(

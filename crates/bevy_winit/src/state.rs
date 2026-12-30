@@ -43,6 +43,7 @@ use crate::{
     accessibility::ACCESS_KIT_ADAPTERS,
     converters::{self, convert_touch_phase},
     create_windows,
+    cursor::{apply_cursors, CursorState},
     system::{create_monitors, CachedWindow, WinitWindowPressedKeys},
     AppSendEvent, CreateMonitorParams, CreateWindowParams, RawWinitWindowEvent, UpdateMode,
     WinitSettings, WinitUserEvent, WINIT_WINDOWS,
@@ -101,7 +102,12 @@ pub(crate) struct WinitAppRunnerState {
         Res<'static, WinitSettings>,
         Query<'static, 'static, (Entity, &'static Window)>,
     )>,
-    /// Reused by every `about_to_wait`, so the runner does not rebuild its parameters each frame.
+    cursor_state: CursorState,
+    #[cfg(target_os = "windows")]
+    next_monitor_refresh: Option<Instant>,
+    /// Whether the next update runs directly after the Windows message pump.
+    #[cfg(target_os = "windows")]
+    poll_game: bool,
     create_monitor_state: SystemState<CreateMonitorParams<'static, 'static>>,
     /// Reused by every window event to refresh a changed window's cache, so the runner does not
     /// rebuild the query for each event.
@@ -116,6 +122,7 @@ impl WinitAppRunnerState {
             Query<(&mut Window, &mut CachedWindow, &mut WinitWindowPressedKeys)>,
         > = SystemState::new(app.world_mut());
         let focused_windows_state = SystemState::new(app.world_mut());
+        let cursor_state = CursorState::new(app.world_mut());
         let create_monitor_state = SystemState::new(app.world_mut());
         let cached_windows_query = app.world_mut().query();
 
@@ -138,6 +145,11 @@ impl WinitAppRunnerState {
             pending_modifiers: Vec::new(),
             windows_system_state,
             focused_windows_state,
+            cursor_state,
+            #[cfg(target_os = "windows")]
+            next_monitor_refresh: None,
+            #[cfg(target_os = "windows")]
+            poll_game: false,
             create_monitor_state,
             cached_windows_query,
             scheduled_tick_start: None,
@@ -157,6 +169,16 @@ impl WinitAppRunnerState {
     pub(crate) fn world_mut(&mut self) -> &mut World {
         self.app.world_mut()
     }
+}
+
+/// Consume a display invalidation or the fallback deadline on the next pump.
+#[cfg(target_os = "windows")]
+fn monitor_refresh_due(deadline: &mut Option<Instant>, now: Instant) -> bool {
+    if deadline.is_some_and(|next| now < next) {
+        return false;
+    }
+    *deadline = Some(now + core::time::Duration::from_secs(1));
+    true
 }
 
 impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
@@ -179,6 +201,11 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
             self.redraw_requested = true;
         }
 
+        // An OS paint during dispatch can consume this poll's update opportunity.
+        #[cfg(target_os = "windows")]
+        if self.poll_game && matches!(cause, StartCause::Poll) {
+            self.ran_update_since_last_redraw = false;
+        }
         self.wait_elapsed = match cause {
             StartCause::WaitCancelled {
                 requested_resume, ..
@@ -197,6 +224,10 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
         // Mark the state as `WillResume`. This will let the schedule run one extra time
         // when actually resuming the app
         self.lifecycle = AppLifecycle::WillResume;
+        #[cfg(target_os = "windows")]
+        {
+            self.next_monitor_refresh = None;
+        }
 
         // Create the initial window if needed
         let mut create_window = SystemState::<CreateWindowParams>::from_world(self.world_mut());
@@ -227,6 +258,16 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
         event: WindowEvent,
     ) {
         self.window_event_received = true;
+        #[cfg(target_os = "windows")]
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Resized(_)
+                | WindowEvent::Focused(true)
+        ) {
+            self.next_monitor_refresh = None;
+        }
 
         #[cfg_attr(
             not(target_os = "windows"),
@@ -486,12 +527,20 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let world = self.app.world_mut();
-        create_monitors(
-            event_loop,
-            self.create_monitor_state.get_mut(world).unwrap(),
-        );
-        self.create_monitor_state.apply(world);
+        // Windows winit has no monitor hotplug event. Recheck stationary displays
+        // periodically without enumerating them on every iteration of Poll.
+        #[cfg(target_os = "windows")]
+        let refresh = monitor_refresh_due(&mut self.next_monitor_refresh, Instant::now());
+        #[cfg(not(target_os = "windows"))]
+        let refresh = true;
+        if refresh {
+            let world = self.app.world_mut();
+            create_monitors(
+                event_loop,
+                self.create_monitor_state.get_mut(world).unwrap(),
+            );
+            self.create_monitor_state.apply(world);
+        }
 
         // TODO: This is a workaround for https://github.com/bevyengine/bevy/issues/17488
         //       while preserving the iOS fix in https://github.com/bevyengine/bevy/pull/11245
@@ -512,6 +561,12 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                 })
             }
 
+            if self.poll_game {
+                if self.app_exit.is_none() && !self.ran_update_since_last_redraw {
+                    self.redraw_requested(event_loop);
+                }
+                return;
+            }
             if self.app_exit.is_none()
                 && (self.startup_forced_updates > 0
                     || matches!(self.update_mode, UpdateMode::Reactive { .. })
@@ -645,10 +700,12 @@ impl WinitAppRunnerState {
             // This is a temporary solution, full solution is mentioned here: https://github.com/bevyengine/bevy/issues/1343#issuecomment-770091684
             if !self.ran_update_since_last_redraw || all_invisible {
                 self.run_app_update();
-                #[cfg(feature = "custom_cursor")]
-                self.update_cursors(event_loop);
-                #[cfg(not(feature = "custom_cursor"))]
-                self.update_cursors();
+                apply_cursors(
+                    &mut self.cursor_state,
+                    self.app.world_mut(),
+                    #[cfg(feature = "custom_cursor")]
+                    event_loop,
+                );
                 self.ran_update_since_last_redraw = true;
             } else {
                 self.redraw_requested = true;
@@ -680,6 +737,25 @@ impl WinitAppRunnerState {
             let (config, windows) = self.focused_windows_state.get(self.app.world()).unwrap();
             let focused = windows.iter().any(|(_, window)| window.focused);
             update_mode = config.update_mode(focused);
+            #[cfg(target_os = "windows")]
+            {
+                // Keep startup, desktop interaction (including modal move/resize),
+                // multi-window and unfocused pacing on the native redraw path.
+                self.poll_game = self.startup_forced_updates == 0
+                    && self.lifecycle == AppLifecycle::Running
+                    && update_mode == UpdateMode::Continuous
+                    && windows.single().is_ok_and(|(entity, window)| {
+                        window.focused
+                            && window.visible
+                            && self
+                                .app
+                                .world()
+                                .get::<bevy_window::CursorOptions>(entity)
+                                .is_some_and(|cursor| {
+                                    cursor.grab_mode == bevy_window::CursorGrabMode::Locked
+                                })
+                    });
+            }
         }
 
         // The update mode could have been changed, so we need to redraw and force an update
@@ -706,7 +782,11 @@ impl WinitAppRunnerState {
                         target_os = "ios",
                         all(target_os = "linux", any(feature = "x11", feature = "wayland"))
                     )) => {
-                        let visible = WINIT_WINDOWS.with_borrow(|winit_windows| {
+                        #[cfg(target_os = "windows")]
+                        let needs_paint = !self.poll_game;
+                        #[cfg(not(target_os = "windows"))]
+                        let needs_paint = true;
+                        let visible = needs_paint && WINIT_WINDOWS.with_borrow(|winit_windows| {
                             winit_windows
                                 .windows
                                 .iter()
@@ -921,27 +1001,20 @@ impl WinitAppRunnerState {
         }
     }
 
-    #[expect(
-        clippy::drain_collect,
-        reason = "draining preserves the capacity of the event buffers, which are refilled every frame"
-    )]
     fn forward_bevy_events(&mut self) {
         self.reconcile_pending_modifiers();
 
-        let raw_winit_events = self.raw_winit_events.drain(..).collect::<Vec<_>>();
-        let window_events = self.bevy_window_events.drain(..).collect::<Vec<_>>();
-        let world = self.world_mut();
-
-        if !raw_winit_events.is_empty() {
+        let world = self.app.world_mut();
+        if !self.raw_winit_events.is_empty() {
             world
                 .resource_mut::<Messages<RawWinitWindowEvent>>()
-                .write_batch(raw_winit_events);
+                .write_batch(self.raw_winit_events.drain(..));
         }
 
-        if !window_events.is_empty() {
+        if !self.bevy_window_events.is_empty() {
             world
                 .resource_mut::<Messages<BevyWindowEvent>>()
-                .write_batch(window_events);
+                .write_batch(self.bevy_window_events.drain(..));
         }
     }
 }
@@ -1036,6 +1109,20 @@ mod tests {
     use bevy_app::Update;
 
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn monitor_poll_skips_steady_frames_until_invalidated_or_due() {
+        let now = Instant::now();
+        let mut deadline = None;
+        assert!(monitor_refresh_due(&mut deadline, now));
+        assert!(!monitor_refresh_due(&mut deadline, now));
+        let next = deadline.unwrap();
+        assert!(monitor_refresh_due(&mut deadline, next));
+        assert!(!monitor_refresh_due(&mut deadline, next));
+        deadline = None;
+        assert!(monitor_refresh_due(&mut deadline, next));
+    }
 
     #[test]
     fn test_react_to_scale_factor_change_with_changed_scale_factor() {

@@ -1,19 +1,23 @@
 //! Work the render thread finishes after it hands the render app back.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use bevy_ecs::{resource::Resource, system::Res};
 use bevy_platform::sync::{Arc, Mutex, PoisonError};
+use smallvec::SmallVec;
 
-type TailWork = Box<dyn FnOnce() + Send>;
+// The queue is taken each frame so callbacks may enqueue work for the next run.
+// Keep the common submission, presentation, poll and timing callbacks inline.
+pub(super) type FrameCallbacks = SmallVec<[Box<dyn FnOnce() + Send>; 8]>;
 
 /// Queues this frame's work that needs no render world, such as presenting swap chains or polling
 /// the device, to run after the render schedule.
 ///
 /// With `PipelinedRenderingPlugin` the render thread runs the queue after handing the app back,
 /// overlapping the next extraction. Otherwise [`run_frame_tail`] runs it at the end of the render
-/// schedule. The queue always runs in order before the next render schedule starts.
+/// schedule. The queue runs in order before the next render schedule starts. A Windows
+/// Vulkan present dispatched by the tail can continue until the next surface access.
 #[derive(Resource, Clone, Default)]
-pub struct RenderFrameTail(Arc<Mutex<Vec<TailWork>>>);
+pub struct RenderFrameTail(Arc<Mutex<FrameCallbacks>>);
 
 impl RenderFrameTail {
     /// Runs `work` once this frame's render schedule has finished.

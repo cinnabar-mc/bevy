@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "windows"))]
 use crate::renderer::wgpu_wrapper;
 use crate::sync_world::{MainEntity, RenderEntity, SyncToRenderWorld};
 use crate::{
@@ -172,15 +173,14 @@ impl ExtractedWindow {
         self.swap_chain_texture = None;
     }
 
-    fn set_swapchain_texture(
-        &mut self,
-        frame: wgpu::SurfaceTexture,
-        texture_view_format: Option<TextureFormat>,
-    ) {
+    fn set_swapchain_texture(&mut self, frame: wgpu::SurfaceTexture, surface: &SurfaceData) {
         // `add_srgb_suffix` would give an sRGB view to a non-sRGB format an HDR
         // negotiation chose.
-        self.swap_chain_texture_view_format =
-            Some(texture_view_format.unwrap_or_else(|| frame.texture.format()));
+        self.swap_chain_texture_view_format = Some(
+            surface
+                .texture_view_format
+                .unwrap_or_else(|| frame.texture.format()),
+        );
         let texture_view_descriptor = TextureViewDescriptor {
             format: self.swap_chain_texture_view_format,
             ..default()
@@ -188,7 +188,19 @@ impl ExtractedWindow {
         self.swap_chain_texture_view = Some(TextureView::from(
             frame.texture.create_view(&texture_view_descriptor),
         ));
-        self.swap_chain_texture = Some(SurfaceTexture::from(frame));
+        let frame = SurfaceTexture::from(frame);
+        #[cfg(target_os = "windows")]
+        let frame = {
+            let mut frame = frame;
+            if matches!(
+                surface.configuration.present_mode,
+                wgpu::PresentMode::Immediate | wgpu::PresentMode::Mailbox
+            ) {
+                frame.presenter = surface.surface.clone();
+            }
+            frame
+        };
+        self.swap_chain_texture = Some(frame);
     }
 
     fn has_swapchain_texture(&self) -> bool {
@@ -382,8 +394,21 @@ fn write_back_surface_color_spaces(
     }
 }
 
-// TODO: what lifetime should this be?
+#[cfg(not(target_os = "windows"))]
 wgpu_wrapper!(struct WgpuSurface(wgpu::Surface<'static>));
+
+#[cfg(target_os = "windows")]
+type WgpuSurface = alloc::sync::Arc<crate::renderer::PresentSurface>;
+
+/// Bind the native window lifetime to the swap chain when presentation can outlive extraction.
+fn wrap_surface(surface: wgpu::Surface<'static>, _handle: &RawHandleWrapper) -> WgpuSurface {
+    #[cfg(target_os = "windows")]
+    {
+        WgpuSurface::new(crate::renderer::PresentSurface::new(surface, _handle))
+    }
+    #[cfg(not(target_os = "windows"))]
+    WgpuSurface::new(surface)
+}
 
 #[derive(Component)]
 pub struct SurfaceData {
@@ -415,9 +440,23 @@ impl SurfaceData {
         })
     }
 
+    /// Retire a dispatched frame without acquiring another drawable.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn wait_for_present(&self) {
+        if let Some(owner) = &self.surface {
+            owner.wait_for_present();
+        }
+    }
+
     /// The window's surface, for capability and display queries.
     /// Returns no surface while a failed recreation is waiting to be retried.
     pub fn surface(&self) -> Option<&wgpu::Surface<'static>> {
+        #[cfg(target_os = "windows")]
+        {
+            self.wait_for_present();
+            self.surface.as_ref().map(|owner| &owner.surface)
+        }
+        #[cfg(not(target_os = "windows"))]
         self.surface.as_deref()
     }
 
@@ -572,6 +611,11 @@ pub fn prepare_windows(
             surface_data.acquire_deferred = false;
         }
         if !window.is_drawable(render_device.limits().max_texture_dimension_2d) {
+            // Minimized windows skip create_surfaces and may not acquire again.
+            #[cfg(target_os = "windows")]
+            if let Some(data) = &maybe_surface_data {
+                data.wait_for_present();
+            }
             window.clear_swapchain_texture();
             continue;
         }
@@ -700,7 +744,7 @@ fn acquire_swap_chain_texture(
     match result {
         wgpu::CurrentSurfaceTexture::Success(surface_texture)
         | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
-            window.set_swapchain_texture(surface_texture, surface_data.texture_view_format);
+            window.set_swapchain_texture(surface_texture, surface_data);
         }
         #[cfg(target_os = "linux")]
         wgpu::CurrentSurfaceTexture::Timeout if may_erroneously_timeout() => {
@@ -1048,7 +1092,7 @@ pub fn create_surfaces(
             window.color_space_request_changed = false;
             window.resolved_color_space = Some(negotiated.resolved);
             commands.entity(entity).insert(SurfaceData {
-                surface: Some(WgpuSurface::new(surface)),
+                surface: Some(wrap_surface(surface, handle)),
                 recovery: SurfaceRecovery::default(),
                 configuration,
                 texture_view_format,
@@ -1064,6 +1108,9 @@ pub fn create_surfaces(
         };
 
         if data.requires_configuration(&window) {
+            // A lost swap chain is replaced before the next surface() access.
+            #[cfg(target_os = "windows")]
+            data.wait_for_present();
             window.clear_swapchain_texture();
             if data.recovery.needs_recreation() {
                 let result = replace_surface(&mut data.surface, || {
@@ -1075,7 +1122,7 @@ pub fn create_surfaces(
                             raw_window_handle: handle.get_window_handle(),
                         })
                     }
-                    .map(WgpuSurface::new)
+                    .map(|surface| wrap_surface(surface, handle))
                 });
                 if let Err(error) = result {
                     warn!("Couldn't recreate window surface: {error}");
@@ -1677,9 +1724,9 @@ mod tests {
                         resolved_color_space: Some(SurfaceColorSpace::Srgb),
                         needs_initial_present: false,
                     },
-                    handle,
+                    handle.clone(),
                     SurfaceData {
-                        surface: Some(WgpuSurface::new(surface)),
+                        surface: Some(wrap_surface(surface, &handle)),
                         recovery: SurfaceRecovery::default(),
                         configuration: SurfaceConfiguration {
                             usage: TextureUsages::RENDER_ATTACHMENT,

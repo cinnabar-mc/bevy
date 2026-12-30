@@ -1,5 +1,9 @@
 mod frame_submission;
 mod frame_tail;
+#[cfg(target_os = "windows")]
+mod present;
+#[cfg(target_os = "windows")]
+pub(crate) use present::PresentSurface;
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
 mod render_context;
@@ -131,6 +135,16 @@ pub fn render_system(
             .contains_resource::<FrameTailOnRenderThread>()
             .then(|| world.get_resource::<RenderFrameTail>().cloned())
             .flatten();
+        // Only opt in with deferred submission. Captures, readbacks and diagnostics
+        // keep their original submission, presentation and mapping order.
+        #[cfg(target_os = "windows")]
+        let async_present = tail.is_some()
+            && world
+                .get_resource::<FrameSubmission>()
+                .is_some_and(FrameSubmission::is_deferring)
+            && world
+                .get_resource::<RenderAdapterInfo>()
+                .is_some_and(|info| info.backend == wgpu::Backend::Vulkan);
         if let Ok((views, mut windows, render_queue)) = present_state.get_mut(world) {
             for (window_entity, mut window) in &mut windows {
                 let view_needs_present = views.iter().any(|(view_target, camera)| {
@@ -144,7 +158,14 @@ pub fn render_system(
                     match &tail {
                         Some(tail) => window.present_with(|frame| {
                             let queue = render_queue.clone();
-                            tail.defer(move || frame.present(&queue));
+                            tail.defer(move || {
+                                #[cfg(target_os = "windows")]
+                                if async_present {
+                                    frame.present_in_tail(queue);
+                                    return;
+                                }
+                                frame.present(&queue);
+                            });
                         }),
                         None => window.present(&render_queue),
                     }

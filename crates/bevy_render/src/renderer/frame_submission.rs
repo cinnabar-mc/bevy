@@ -1,13 +1,11 @@
 //! Submitting a frame's command buffers in the render frame tail.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use bevy_ecs::{resource::Resource, world::World};
 use bevy_platform::sync::{Arc, Mutex, PoisonError};
 use wgpu::SubmissionIndex;
 
-use super::{FrameTailOnRenderThread, RenderFrameTail};
-
-type SubmitWork = Box<dyn FnOnce() + Send>;
+use super::{frame_tail::FrameCallbacks, FrameTailOnRenderThread, RenderFrameTail};
 
 /// Opts the render world into submitting the render graph's command buffers in the
 /// [`RenderFrameTail`], after the render app is handed back, so the next extraction overlaps
@@ -46,7 +44,7 @@ struct FrameSubmissionState {
     /// Index of the latest waitable submission made in the frame tail, until taken.
     index: Option<SubmissionIndex>,
     /// Work waiting for a submission deferred into the frame tail; `None` while none is.
-    after: Option<Vec<SubmitWork>>,
+    after: Option<FrameCallbacks>,
     /// Counts deferred submissions, so only a frame's last one runs the waiting work.
     deferred: u64,
 }
@@ -76,7 +74,7 @@ impl FrameSubmission {
     }
 
     /// Whether a submission was deferred into the frame tail and the tail has not made it yet.
-    fn is_deferring(&self) -> bool {
+    pub(super) fn is_deferring(&self) -> bool {
         self.state().after.is_some()
     }
 
@@ -89,7 +87,7 @@ impl FrameSubmission {
     /// to [`Self::after_submit`] from now on waits for it.
     pub(super) fn begin_deferred(&self) -> u64 {
         let mut state = self.state();
-        state.after.get_or_insert_with(Vec::new);
+        state.after.get_or_insert_with(FrameCallbacks::new);
         state.deferred += 1;
         state.deferred
     }
