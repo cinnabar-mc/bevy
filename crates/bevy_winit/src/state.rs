@@ -905,12 +905,9 @@ impl WinitAppRunnerState {
             return;
         }
 
-        let pending = core::mem::take(&mut self.pending_modifiers);
-        let mut synthesized = Vec::new();
-
-        for (window, mods) in pending {
-            let Some(mut pressed_keys) = self.world_mut().get_mut::<WinitWindowPressedKeys>(window)
-            else {
+        let world = self.app.world_mut();
+        for (window, mods) in self.pending_modifiers.drain(..) {
+            let Some(mut pressed_keys) = world.get_mut::<WinitWindowPressedKeys>(window) else {
                 continue;
             };
 
@@ -968,7 +965,7 @@ impl WinitAppRunnerState {
                         // (e.g. it was already held when focus was gained): reapply it.
                         // if the platform cannot attest modifier state this is unreachable.
                         pressed_keys.0.insert(key_code, logical_key.clone());
-                        synthesized.push(KeyboardInput {
+                        self.bevy_window_events.send(KeyboardInput {
                             key_code,
                             logical_key: logical_key.clone(),
                             state: bevy_input::ButtonState::Pressed,
@@ -983,7 +980,7 @@ impl WinitAppRunnerState {
                         let Some(logical_key) = pressed_keys.0.remove(&key_code) else {
                             continue;
                         };
-                        synthesized.push(KeyboardInput {
+                        self.bevy_window_events.send(KeyboardInput {
                             key_code,
                             logical_key,
                             state: bevy_input::ButtonState::Released,
@@ -994,10 +991,6 @@ impl WinitAppRunnerState {
                     }
                 }
             }
-        }
-
-        for event in synthesized {
-            self.bevy_window_events.send(event);
         }
     }
 

@@ -74,7 +74,7 @@ impl FrameSubmission {
     }
 
     /// Whether a submission was deferred into the frame tail and the tail has not made it yet.
-    fn is_deferring(&self) -> bool {
+    pub(super) fn is_deferring(&self) -> bool {
         self.state().after.is_some()
     }
 

@@ -162,9 +162,9 @@ impl ExtractedWindow {
     }
 
     /// The queue depth to request for this window's surface, before wgpu clamps it.
-    fn requested_frame_latency(&self) -> u32 {
+    fn requested_frame_latency(&self, mode: wgpu::PresentMode) -> u32 {
         self.desired_maximum_frame_latency
-            .map_or(DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY, NonZero::get)
+            .map_or(if low_latency_mode(mode) { 1 } else { 2 }, NonZero::get)
     }
 
     /// Releases both retained handles before configuring or replacing a surface.
@@ -192,7 +192,11 @@ impl ExtractedWindow {
         #[cfg(target_os = "windows")]
         let frame = {
             let mut frame = frame;
-            frame._surface = surface.surface.clone();
+            // Inline frames also retain the native window until the tail presents.
+            frame.presenter = surface
+                .surface
+                .clone()
+                .map(|owner| (owner, low_latency_mode(surface.configuration.present_mode)));
             frame
         };
         self.swap_chain_texture = Some(frame);
@@ -435,11 +439,20 @@ impl SurfaceData {
         })
     }
 
+    /// Retire a dispatched frame without acquiring another drawable.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn wait_for_present(&self) {
+        if let Some(owner) = &self.surface {
+            owner.wait_for_present();
+        }
+    }
+
     /// The window's surface, for capability and display queries.
     /// Returns no surface while a failed recreation is waiting to be retried.
     pub fn surface(&self) -> Option<&wgpu::Surface<'static>> {
         #[cfg(target_os = "windows")]
         {
+            self.wait_for_present();
             self.surface.as_ref().map(|owner| &owner.surface)
         }
         #[cfg(not(target_os = "windows"))]
@@ -467,7 +480,8 @@ impl SurfaceData {
     /// Whether `window` requests a queue depth other than the configured one. Compares requests,
     /// so a depth wgpu clamps is not configured again every frame.
     pub(super) fn frame_latency_changed(&self, window: &ExtractedWindow) -> bool {
-        self.configuration.desired_maximum_frame_latency != window.requested_frame_latency()
+        self.configuration.desired_maximum_frame_latency
+            != window.requested_frame_latency(self.configuration.present_mode)
     }
 
     /// Queries the current surface after any pending replacement.
@@ -597,6 +611,11 @@ pub fn prepare_windows(
             surface_data.acquire_deferred = false;
         }
         if !window.is_drawable(render_device.limits().max_texture_dimension_2d) {
+            // Minimized windows skip create_surfaces and may not acquire again.
+            #[cfg(target_os = "windows")]
+            if let Some(data) = &maybe_surface_data {
+                data.wait_for_present();
+            }
             window.clear_swapchain_texture();
             continue;
         }
@@ -992,11 +1011,13 @@ fn negotiate_surface_format(
     negotiated
 }
 
-// 2 is wgpu's default/what we've been using so far.
-// 1 is the minimum, but may cause lower framerates due to the cpu waiting for the gpu to finish
-// all work for the previous frame before starting work on the next frame, which then means the gpu
-// has to wait for the cpu to finish to start on the next frame.
-const DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY: u32 = 2;
+/// Use the negotiated mode so FIFO fallbacks retain their usual buffering.
+fn low_latency_mode(mode: wgpu::PresentMode) -> bool {
+    matches!(
+        mode,
+        wgpu::PresentMode::Immediate | wgpu::PresentMode::Mailbox
+    )
+}
 
 /// Creates window surfaces.
 pub fn create_surfaces(
@@ -1055,7 +1076,7 @@ pub fn create_surfaces(
                 height: window.physical_height,
                 usage: TextureUsages::RENDER_ATTACHMENT,
                 present_mode,
-                desired_maximum_frame_latency: window.requested_frame_latency(),
+                desired_maximum_frame_latency: window.requested_frame_latency(present_mode),
                 alpha_mode: match window.alpha_mode {
                     CompositeAlphaMode::Auto => wgpu::CompositeAlphaMode::Auto,
                     CompositeAlphaMode::Opaque => wgpu::CompositeAlphaMode::Opaque,
@@ -1089,6 +1110,9 @@ pub fn create_surfaces(
         };
 
         if data.requires_configuration(&window) {
+            // A lost swap chain is replaced before the next surface() access.
+            #[cfg(target_os = "windows")]
+            data.wait_for_present();
             window.clear_swapchain_texture();
             if data.recovery.needs_recreation() {
                 let result = replace_surface(&mut data.surface, || {
@@ -1114,7 +1138,8 @@ pub fn create_surfaces(
             };
             data.configuration.width = window.physical_width;
             data.configuration.height = window.physical_height;
-            data.configuration.desired_maximum_frame_latency = window.requested_frame_latency();
+            data.configuration.desired_maximum_frame_latency =
+                window.requested_frame_latency(present_mode);
             data.configuration.present_mode = present_mode;
             let renegotiate = window.color_space_request_changed || data.needs_reconfiguration();
             data.renegotiate(&caps, &window.display_target, renegotiate);
@@ -1841,6 +1866,24 @@ mod tests {
     fn surface_added(world: &World, window: Entity) -> Tick {
         let window = world.entity(window);
         window.get_change_ticks::<SurfaceData>().unwrap().added
+    }
+
+    #[test]
+    fn frame_latency_follows_the_negotiated_mode_unless_overridden() {
+        let mut test = ConfiguredWindow::new();
+        let mut window = test.extracted_window();
+        window.present_mode = PresentMode::AutoNoVsync;
+        for (mode, depth) in [
+            (wgpu::PresentMode::Immediate, 1),
+            (wgpu::PresentMode::Mailbox, 1),
+            (wgpu::PresentMode::Fifo, 2),
+            (wgpu::PresentMode::FifoRelaxed, 2),
+        ] {
+            window.desired_maximum_frame_latency = None;
+            assert_eq!(window.requested_frame_latency(mode), depth);
+            window.desired_maximum_frame_latency = frame_latency(3);
+            assert_eq!(window.requested_frame_latency(mode), 3);
+        }
     }
 
     /// A queue depth change reconfigures the same surface once and keeps the main textures, after
