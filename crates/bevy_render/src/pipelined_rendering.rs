@@ -502,6 +502,7 @@ pub fn run_fast_render_frame(main_world: &mut World, patch: impl FnOnce(&mut Wor
         }
         let world = render_app.world_mut();
         world.insert_resource(FastRenderFrame(true));
+        crate::view::screenshot::reset_replay_screenshots(world);
         world
             .run_system_cached(reset_replay_windows)
             .expect("window query has no required resources");
@@ -948,6 +949,16 @@ mod tests {
             let mut render_app = SubApp::new();
             #[derive(Resource)]
             struct Patched;
+            let window = main_world.spawn_empty().id();
+            let mut targets = crate::view::screenshot::RenderScreenshotTargets::default();
+            targets.insert(
+                main_world.spawn_empty().id(),
+                bevy_camera::RenderTarget::Window(bevy_window::WindowRef::Entity(window))
+                    .normalize(None)
+                    .unwrap(),
+            );
+            assert!(targets.captures_window(window));
+            render_app.world_mut().insert_resource(targets);
             render_app.set_extract(|_, render_world| {
                 assert!(!render_world.resource::<FastRenderFrame>().0);
                 render_world.insert_resource(Extracted);
@@ -956,6 +967,9 @@ mod tests {
             assert!(!run_fast_render_frame(&mut World::new(), |_| panic!()));
             assert!(run_fast_render_frame(&mut main_world, |world| {
                 assert!(world.resource::<FastRenderFrame>().0);
+                let targets = world.resource::<crate::view::screenshot::RenderScreenshotTargets>();
+                assert!(targets.is_empty());
+                assert!(!targets.captures_window(window));
                 world.insert_resource(Patched);
             }));
             let render_app = app_to_render_receiver.try_recv().unwrap();
