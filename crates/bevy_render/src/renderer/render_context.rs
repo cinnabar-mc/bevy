@@ -188,6 +188,13 @@ impl PendingCommandBuffers {
         }
     }
 
+    /// Records a frame submission made directly on the queue (such as a raw-HAL fast replay),
+    /// suppressing the idle empty-frame flush and preserving its waitable index.
+    pub fn record_external_submission(&mut self, index: SubmissionIndex) {
+        self.inner().finished_any = true;
+        self.record_submission(Some(index));
+    }
+
     /// Moves every pending command buffer and encoder into `tail`, which finishes them and submits
     /// them to `queue` in one submission after the render app is handed back. The submission's
     /// index goes to `submission`, which also holds work that must follow it until then.

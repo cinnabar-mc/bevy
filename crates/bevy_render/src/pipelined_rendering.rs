@@ -346,6 +346,9 @@ impl Plugin for PipelinedRenderingPlugin {
             .remove_sub_app(RenderApp)
             .expect("Unable to get RenderApp. Another plugin may have removed the RenderApp before PipelinedRenderingPlugin");
 
+        render_app
+            .world_mut()
+            .insert_resource(FastRenderFrame(false));
         // clone main thread executor to render world
         let executor = app.world().resource::<MainThreadExecutor>().clone();
         render_app.world_mut().insert_resource(executor.clone());
@@ -475,40 +478,85 @@ fn update_and_return(
     true
 }
 
-// This function waits for the rendering world to be received,
-// runs extract, and then sends the rendering world back to the render thread.
-fn renderer_extract(app_world: &mut World, _world: &mut World) {
-    app_world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
-        // Only borrow the executor on a blocking receive. A ready app needs
-        // neither a task scope nor a main-world executor removal and reinsertion.
-        let render_app = render_channels
-            .try_recv()
-            .or_else(|| render_channels.try_recv_soon())
-            .or_else(|| {
-                ComputeTaskPool::get()
-                    .scope_with_executor(
-                        true,
-                        Some(&world.resource::<MainThreadExecutor>().0),
-                        |s| {
-                            // Poll the receive on this thread: the scope ticks it while running
-                            // main-thread tasks, and the render thread's send wakes this thread.
-                            // Spawning it onto the pool would wake a worker every frame.
-                            s.spawn_on_scope(async { render_channels.recv_for_extraction().await });
-                        },
-                    )
-                    .pop()
-                    .unwrap()
-            });
-        // The render thread is gone if it can neither send the render app back nor take it:
-        // it panicked during the render update, or in its frame tail after returning the app.
-        let sent = render_app.is_some_and(|mut render_app| {
-            render_app.extract(world);
-            render_channels.send_blocking(render_app)
-        });
-        if !sent {
-            world.write_message(AppExit::error());
+/// True while the render world is executing a fast-replay frame that bypassed ExtractSchedule.
+/// Automatically reset to `FastRenderFrame(false)` before every normal `renderer_extract`.
+#[derive(bevy_ecs::resource::Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastRenderFrame(pub bool);
+
+/// Receives the pipelined render app, marks `FastRenderFrame(true)`, runs `patch` directly
+/// on the render world (completely skipping `ExtractSchedule`), and sends the render app
+/// back to the render thread. Returns `false` if the render thread is gone or pipelined
+/// rendering is inactive.
+pub fn run_fast_render_frame(
+    main_world: &mut World,
+    patch: impl FnOnce(&mut World),
+) -> bool {
+    handoff(main_world, |_, render_app| {
+        let world = render_app.world_mut();
+        world.insert_resource(FastRenderFrame(true));
+        world
+            .run_system_cached(reset_replay_windows)
+            .expect("window query has no required resources");
+        patch(world);
+    })
+}
+
+/// Retire presented views and consume extraction's one-frame configuration flags.
+fn reset_replay_windows(mut windows: bevy_ecs::prelude::Query<&mut crate::view::ExtractedWindow>) {
+    for mut window in &mut windows {
+        if window.swap_chain_texture.is_none() {
+            window.swap_chain_texture_view = None;
         }
-    });
+        window.size_changed = false;
+        window.present_mode_changed = false;
+    }
+}
+
+fn renderer_extract(app_world: &mut World, _world: &mut World) {
+    if !handoff(app_world, |world, render_app| {
+        render_app
+            .world_mut()
+            .insert_resource(FastRenderFrame(false));
+        render_app.extract(world);
+    }) {
+        app_world.write_message(AppExit::error());
+    }
+}
+
+/// Pump main-thread work while waiting and return ownership after preparing the frame.
+fn handoff(app_world: &mut World, prepare: impl FnOnce(&mut World, &mut SubApp)) -> bool {
+    app_world
+        .try_resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
+            // Only borrow the executor on a blocking receive. A ready app needs
+            // neither a task scope nor a main-world executor removal and reinsertion.
+            let render_app = render_channels
+                .try_recv()
+                .or_else(|| render_channels.try_recv_soon())
+                .or_else(|| {
+                    ComputeTaskPool::get()
+                        .scope_with_executor(
+                            true,
+                            Some(&world.resource::<MainThreadExecutor>().0),
+                            |s| {
+                                // Poll the receive on this thread: the scope ticks it while running
+                                // main-thread tasks, and the render thread's send wakes this thread.
+                                // Spawning it onto the pool would wake a worker every frame.
+                                s.spawn_on_scope(async {
+                                    render_channels.recv_for_extraction().await
+                                });
+                            },
+                        )
+                        .pop()
+                        .unwrap()
+                });
+            // The render thread is gone if it can neither send the render app back nor take it:
+            // it panicked during the render update, or in its frame tail after returning the app.
+            render_app.is_some_and(|mut render_app| {
+                prepare(world, &mut render_app);
+                render_channels.send_blocking(render_app)
+            })
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(all(test, feature = "multi_threaded"))]
@@ -863,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn renderer_extract_extracts_a_returned_render_app_and_sends_it_back() {
+    fn fast_render_patches_without_extract_and_normal_handoff_resets_the_marker() {
         #[derive(Resource)]
         struct Extracted;
 
@@ -881,7 +929,21 @@ mod tests {
                 executor,
             ));
             let mut render_app = SubApp::new();
-            render_app.set_extract(|_, render_world| render_world.insert_resource(Extracted));
+            #[derive(Resource)]
+            struct Patched;
+            render_app.set_extract(|_, render_world| {
+                assert!(!render_world.resource::<FastRenderFrame>().0);
+                render_world.insert_resource(Extracted);
+            });
+            render_to_app_sender.send_blocking(render_app).unwrap();
+            assert!(!run_fast_render_frame(&mut World::new(), |_| panic!()));
+            assert!(run_fast_render_frame(&mut main_world, |world| {
+                assert!(world.resource::<FastRenderFrame>().0);
+                world.insert_resource(Patched);
+            }));
+            let render_app = app_to_render_receiver.try_recv().unwrap();
+            assert!(!render_app.world().contains_resource::<Extracted>());
+            assert!(render_app.world().contains_resource::<Patched>());
             render_to_app_sender.send_blocking(render_app).unwrap();
 
             renderer_extract(&mut main_world, &mut World::new());
