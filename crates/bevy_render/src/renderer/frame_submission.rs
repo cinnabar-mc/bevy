@@ -1,13 +1,11 @@
 //! Submitting a frame's command buffers in the render frame tail.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use bevy_ecs::{resource::Resource, world::World};
 use bevy_platform::sync::{Arc, Mutex, PoisonError};
 use wgpu::SubmissionIndex;
 
-use super::{FrameTailOnRenderThread, RenderFrameTail};
-
-type SubmitWork = Box<dyn FnOnce() + Send>;
+use super::{frame_tail::FrameCallbacks, FrameTailOnRenderThread, RenderFrameTail};
 
 /// Opts the render world into submitting the render graph's command buffers in the
 /// [`RenderFrameTail`], after the render app is handed back, so the next extraction overlaps
@@ -46,7 +44,7 @@ struct FrameSubmissionState {
     /// Index of the latest waitable submission made in the frame tail, until taken.
     index: Option<SubmissionIndex>,
     /// Work waiting for a submission deferred into the frame tail; `None` while none is.
-    after: Option<Vec<SubmitWork>>,
+    after: Option<FrameCallbacks>,
     /// Counts deferred submissions, so only a frame's last one runs the waiting work.
     deferred: u64,
 }
@@ -76,7 +74,7 @@ impl FrameSubmission {
     }
 
     /// Whether a submission was deferred into the frame tail and the tail has not made it yet.
-    fn is_deferring(&self) -> bool {
+    pub(super) fn is_deferring(&self) -> bool {
         self.state().after.is_some()
     }
 
@@ -89,7 +87,7 @@ impl FrameSubmission {
     /// to [`Self::after_submit`] from now on waits for it.
     pub(super) fn begin_deferred(&self) -> u64 {
         let mut state = self.state();
-        state.after.get_or_insert_with(Vec::new);
+        state.after.get_or_insert_with(FrameCallbacks::new);
         state.deferred += 1;
         state.deferred
     }
@@ -118,27 +116,18 @@ impl FrameSubmission {
 /// buffers right after the submission. Once a submission of this frame is deferred, every later
 /// one is too, whatever changed since, so none of them reaches the queue ahead of it.
 pub fn frame_tail_submission(world: &World) -> Option<(RenderFrameTail, FrameSubmission)> {
-    let deferring = world
-        .get_resource::<FrameSubmission>()
-        .is_some_and(FrameSubmission::is_deferring);
-    if deferring {
-        return Some((
-            world.get_resource::<RenderFrameTail>()?.clone(),
-            world.get_resource::<FrameSubmission>()?.clone(),
-        ));
-    }
-    if !world.contains_resource::<SubmitInFrameTail>()
-        || !world.contains_resource::<FrameTailOnRenderThread>()
-        || world.contains_resource::<crate::diagnostic::internal::DiagnosticsRecorder>()
-        || crate::view::screenshot::has_screenshot_commands(world)
-        || crate::gpu_readback::has_readback_commands(world)
+    let submission = world.get_resource::<FrameSubmission>()?;
+    let tail = world.get_resource::<RenderFrameTail>()?;
+    if !submission.is_deferring()
+        && (!world.contains_resource::<SubmitInFrameTail>()
+            || !world.contains_resource::<FrameTailOnRenderThread>()
+            || world.contains_resource::<crate::diagnostic::internal::DiagnosticsRecorder>()
+            || crate::view::screenshot::has_screenshot_commands(world)
+            || crate::gpu_readback::has_readback_commands(world))
     {
         return None;
     }
-    Some((
-        world.get_resource::<RenderFrameTail>()?.clone(),
-        world.get_resource::<FrameSubmission>()?.clone(),
-    ))
+    Some((tail.clone(), submission.clone()))
 }
 
 #[cfg(test)]

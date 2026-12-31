@@ -35,7 +35,7 @@ const MAX_SEQUENTIAL_FINISHES: usize = 4;
 
 #[derive(Default)]
 struct PendingCommandBuffersInner {
-    commands: Vec<PendingCommandBuffer>,
+    commands: smallvec::SmallVec<[PendingCommandBuffer; 2]>,
     /// Includes buffers handed to the frame tail before they are finished.
     finished_any: bool,
     /// The frame's open command encoder, whose commands follow every entry of `commands`.
@@ -122,7 +122,7 @@ impl PendingCommandBuffers {
     fn append(&mut self, commands: &mut Vec<PendingCommandBuffer>) {
         let inner = self.inner();
         inner.close_frame_encoder();
-        inner.commands.append(commands);
+        inner.commands.extend(commands.drain(..));
     }
 
     pub fn push_encoder(&mut self, encoder: CommandEncoder, name: impl Into<Cow<'static, str>>) {
@@ -865,6 +865,18 @@ mod tests {
             .create_command_encoder(&Default::default())
             .finish();
         world.resource_mut::<PendingCommandBuffers>().push([buffer]);
+    }
+
+    #[test]
+    fn deferred_commands_use_inline_storage_after_handoff() {
+        let mut world = world();
+        push_buffer(&mut world);
+        push_buffer(&mut world);
+        let mut pending = world.resource_mut::<PendingCommandBuffers>();
+        let commands = core::mem::take(&mut pending.inner().commands);
+        assert_eq!(commands.len(), 2);
+        assert!(!commands.spilled());
+        assert!(pending.is_empty());
     }
 
     #[test]

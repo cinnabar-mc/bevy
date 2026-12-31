@@ -222,6 +222,9 @@ pub(crate) fn entity_sync_system<L: AppLabel + Clone + Copy + Eq>(
     main_world: &mut World,
     sub_world: &mut World,
 ) {
+    if main_world.resource::<PendingSyncEntity<L>>().is_empty() {
+        return;
+    }
     main_world.resource_scope(|world, mut pending: Mut<PendingSyncEntity<L>>| {
         // TODO : batching record
         for record in pending.drain(..) {
@@ -638,6 +641,10 @@ mod tests {
             .id();
 
         entity_sync_system::<ExtractApp>(&mut main_world, &mut sub_world);
+
+        main_world.clear_trackers();
+        entity_sync_system::<ExtractApp>(&mut main_world, &mut sub_world);
+        assert!(!main_world.is_resource_changed::<PendingSyncEntity<ExtractApp>>());
 
         let mut q = sub_world.query_filtered::<Entity, With<MainEntity>>();
 
