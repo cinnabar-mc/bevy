@@ -73,6 +73,21 @@ impl FrameSubmission {
         }
     }
 
+    /// Defers an external queue submission into the frame tail, keeping the frame in
+    /// deferred mode and releasing waiting callbacks after its last submission.
+    pub fn defer_submit(
+        &self,
+        tail: &RenderFrameTail,
+        work: impl FnOnce() -> Option<SubmissionIndex> + Send + 'static,
+    ) {
+        let sequence = self.begin_deferred();
+        let submission = self.clone();
+        tail.defer(move || {
+            let index = work();
+            submission.finish_deferred(sequence, index);
+        });
+    }
+
     /// Whether a submission was deferred into the frame tail and the tail has not made it yet.
     pub(super) fn is_deferring(&self) -> bool {
         self.state().after.is_some()
@@ -138,6 +153,29 @@ mod tests {
     fn index() -> Option<SubmissionIndex> {
         let (_device, queue) = wgpu::Device::noop(&Default::default());
         queue.submit([])
+    }
+
+    #[test]
+    fn external_submission_defers_callbacks_and_publishes_its_index() {
+        let tail = RenderFrameTail::default();
+        let submission = FrameSubmission::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let submitted = order.clone();
+        submission.defer_submit(&tail, move || {
+            submitted.lock().unwrap().push("submit");
+            index()
+        });
+        let after = order.clone();
+        submission.after_submit(move || after.lock().unwrap().push("after"));
+        assert!(submission.is_deferring());
+        assert!(submission.take_index().is_none());
+        assert!(order.lock().unwrap().is_empty());
+
+        tail.run();
+        assert_eq!(*order.lock().unwrap(), vec!["submit", "after"]);
+        assert!(!submission.is_deferring());
+        assert!(submission.take_index().is_some());
+        assert!(submission.take_index().is_none());
     }
 
     #[test]

@@ -40,6 +40,12 @@ mod terminal_ctrl_c_handler;
 #[cfg(feature = "hotpatching")]
 pub mod hotpatch;
 
+/// Optional main-loop fast-path hook invoked by `bevy_winit` before `app.update()`.
+/// Returning `true` signals that this redraw was handled directly without running the
+/// full Main schedule or ExtractSchedule.
+#[derive(bevy_ecs::resource::Resource, Clone, Copy)]
+pub struct FastFrameHook(pub fn(&mut bevy_ecs::world::World) -> bool);
+
 pub use app::*;
 pub use hierarchy::*;
 pub use main_schedule::*;

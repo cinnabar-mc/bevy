@@ -145,10 +145,16 @@ impl<A: RenderAsset, AFTER: RenderAssetDependency + 'static> Plugin
                     ExtractSchedule,
                     extract_render_asset::<A>.in_set(AssetExtractionSystems),
                 );
-            AFTER::register_system(
-                render_app,
-                prepare_assets::<A>.in_set(RenderSystems::PrepareAssets),
+            let prepare = prepare_assets::<A>.in_set(RenderSystems::PrepareAssets);
+            // Replay retains the previous extraction's added IDs. Retrying now would
+            // discard queued uploads as though they had just been replaced.
+            #[cfg(not(target_family = "wasm"))]
+            let prepare = prepare.run_if(
+                |frame: Option<Res<crate::pipelined_rendering::FastRenderFrame>>| {
+                    !frame.is_some_and(|frame| frame.0)
+                },
             );
+            AFTER::register_system(render_app, prepare);
         }
     }
 }

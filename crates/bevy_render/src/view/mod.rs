@@ -21,7 +21,7 @@ use crate::{
     render_asset::RenderAssets,
     render_phase::ViewRangefinder3d,
     render_resource::{
-        BindGroup, DynamicUniformBuffer, ShaderType, Texture, TextureView, TextureViewId,
+        BindGroup, BufferId, DynamicUniformBuffer, ShaderType, Texture, TextureView, TextureViewId,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     sync_world::MainEntity,
@@ -785,19 +785,29 @@ pub struct ViewUniform {
 #[derive(Resource)]
 pub struct ViewUniforms {
     pub uniforms: DynamicUniformBuffer<ViewUniform>,
+    last_buffer: Option<BufferId>,
+    last_written: Vec<u8>,
+    last_offsets: Vec<(Entity, u32)>,
+    offsets: Vec<(Entity, u32)>,
 }
 
 impl FromWorld for ViewUniforms {
     fn from_world(world: &mut World) -> Self {
-        let mut uniforms = DynamicUniformBuffer::default();
-        uniforms.set_label(Some("view_uniforms_buffer"));
-
         let render_device = world.resource::<RenderDevice>();
+        let alignment = DynamicUniformBuffer::<ViewUniform>::device_alignment(render_device);
+        let mut uniforms = DynamicUniformBuffer::new_with_alignment(alignment);
+        uniforms.set_label(Some("view_uniforms_buffer"));
         if render_device.limits().max_storage_buffers_per_shader_stage > 0 {
             uniforms.add_usages(BufferUsages::STORAGE);
         }
 
-        Self { uniforms }
+        Self {
+            uniforms,
+            last_buffer: None,
+            last_written: Vec::new(),
+            last_offsets: Vec::new(),
+            offsets: Vec::new(),
+        }
     }
 }
 
@@ -1244,133 +1254,213 @@ impl ViewDepthStencilTexture {
     }
 }
 
+type ViewUniformInput = (
+    Entity,
+    Option<&'static ExtractedCamera>,
+    &'static ExtractedView,
+    Option<&'static Frustum>,
+    Option<&'static TemporalJitter>,
+    Option<&'static MipBias>,
+    Option<&'static MainPassResolutionOverride>,
+    Option<&'static ViewUniformOffset>,
+);
+
 pub fn prepare_view_uniforms(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut view_uniforms: ResMut<ViewUniforms>,
-    views: Query<(
-        Entity,
-        Option<&ExtractedCamera>,
-        &ExtractedView,
-        Option<&Frustum>,
-        Option<&TemporalJitter>,
-        Option<&MipBias>,
-        Option<&MainPassResolutionOverride>,
-    )>,
+    views: Query<ViewUniformInput>,
     frame_count: Res<FrameCount>,
     shadow_lod_origin: Option<Res<RenderShadowLodOrigin>>,
 ) {
-    let view_iter = views.iter();
-    let view_count = view_iter.len();
-    let Some(mut writer) =
-        view_uniforms
-            .uniforms
-            .get_writer(view_count, &render_device, &render_queue)
-    else {
-        return;
-    };
-    for (
-        entity,
+    view_uniforms.update(
+        &render_device,
+        &render_queue,
+        &views,
+        &frame_count,
+        shadow_lod_origin.as_deref(),
+        Some(&mut commands),
+    );
+}
+
+/// Updates view uniforms without running the render schedule. Returns whether bytes were
+/// uploaded, or `None` if the schedule must repair the buffer or view offsets first.
+pub fn write_view_uniform_if_changed(world: &mut World) -> Option<bool> {
+    world.run_system_cached(update_direct_view_uniforms).ok()?
+}
+
+/// Reuses the render world's cached query state across direct frames.
+fn update_direct_view_uniforms(
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    mut view_uniforms: ResMut<ViewUniforms>,
+    views: Query<ViewUniformInput>,
+    frame_count: Res<FrameCount>,
+    shadow_lod_origin: Option<Res<RenderShadowLodOrigin>>,
+) -> Option<bool> {
+    view_uniforms.update(
+        &render_device,
+        &render_queue,
+        &views,
+        &frame_count,
+        shadow_lod_origin.as_deref(),
+        None,
+    )
+}
+
+impl ViewUniforms {
+    /// Only the scheduled path can replace bindings or repair missing offsets.
+    fn update(
+        &mut self,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        views: &Query<ViewUniformInput>,
+        frame_count: &FrameCount,
+        shadow_lod_origin: Option<&RenderShadowLodOrigin>,
+        mut commands: Option<&mut Commands>,
+    ) -> Option<bool> {
+        self.uniforms.clear();
+        self.offsets.clear();
+        for input in views {
+            let entity = input.0;
+            let current = input.7;
+            let uniform = build_view_uniform(input, views, frame_count, shadow_lod_origin);
+            let offset = self.uniforms.push(&uniform);
+            if current.is_none_or(|current| current.offset != offset) {
+                commands
+                    .as_mut()?
+                    .entity(entity)
+                    .insert(ViewUniformOffset { offset });
+            }
+            self.offsets.push((entity, offset));
+        }
+        let same_buffer = self.uniforms.can_reuse_buffer()
+            && self.uniforms.buffer().map(|buffer| buffer.id()) == self.last_buffer;
+        if commands.is_none() && (!same_buffer || self.offsets != self.last_offsets) {
+            return None;
+        }
+        if self.offsets.is_empty() {
+            self.last_offsets.clear();
+            return Some(false);
+        }
+        if same_buffer
+            && self.offsets == self.last_offsets
+            && self.uniforms.staged_bytes() == self.last_written
+        {
+            return Some(false);
+        }
+        self.uniforms.write_buffer(device, queue);
+        self.last_buffer = Some(self.uniforms.buffer()?.id());
+        self.last_written.clear();
+        self.last_written
+            .extend_from_slice(self.uniforms.staged_bytes());
+        self.last_offsets.clone_from(&self.offsets);
+        Some(true)
+    }
+}
+
+/// Computes the shader inputs shared by scheduled and direct rendering.
+fn build_view_uniform(
+    input: bevy_ecs::query::QueryItem<'_, '_, ViewUniformInput>,
+    views: &Query<ViewUniformInput>,
+    frame_count: &FrameCount,
+    shadow_lod_origin: Option<&RenderShadowLodOrigin>,
+) -> ViewUniform {
+    let (
+        _,
         extracted_camera,
         extracted_view,
         frustum,
         temporal_jitter,
         mip_bias,
         resolution_override,
-    ) in &views
-    {
-        let viewport = extracted_view.viewport.as_vec4();
-        let main_pass_viewport = extracted_view
-            .main_pass_viewport(resolution_override)
-            .as_vec4();
+        _,
+    ) = input;
+    let viewport = extracted_view.viewport.as_vec4();
+    let main_pass_viewport = extracted_view
+        .main_pass_viewport(resolution_override)
+        .as_vec4();
 
-        let unjittered_projection = extracted_view.clip_from_view;
-        let mut clip_from_view = unjittered_projection;
+    let unjittered_projection = extracted_view.clip_from_view;
+    let mut clip_from_view = unjittered_projection;
 
-        if let Some(temporal_jitter) = temporal_jitter {
-            temporal_jitter.jitter_projection(&mut clip_from_view, main_pass_viewport.zw());
+    if let Some(temporal_jitter) = temporal_jitter {
+        temporal_jitter.jitter_projection(&mut clip_from_view, main_pass_viewport.zw());
+    }
+
+    let view_from_clip = clip_from_view.inverse();
+    let world_from_view = extracted_view.world_from_view.to_matrix();
+    let view_from_world = world_from_view.inverse();
+
+    let clip_from_world = if temporal_jitter.is_some() {
+        clip_from_view * view_from_world
+    } else {
+        extracted_view
+            .clip_from_world
+            .unwrap_or_else(|| clip_from_view * view_from_world)
+    };
+
+    // Map Frustum type to shader array<vec4<f32>, 6>
+    let frustum = frustum
+        .map(|frustum| frustum.half_spaces.map(|h| h.normal_d()))
+        .unwrap_or([Vec4::ZERO; 6]);
+
+    // Determine the position of the camera used for resolving visibility
+    // ranges (LODs).
+    let lod_view_world_position = match (&extracted_camera, &shadow_lod_origin) {
+        (Some(_), _) | (None, None) => {
+            // If we're rendering a camera directly (i.e. we're not
+            // rendering a shadow map), we use this camera's position as the
+            // LOD view position.
+            extracted_view.world_from_view.translation()
         }
-
-        let view_from_clip = clip_from_view.inverse();
-        let world_from_view = extracted_view.world_from_view.to_matrix();
-        let view_from_world = world_from_view.inverse();
-
-        let clip_from_world = if temporal_jitter.is_some() {
-            clip_from_view * view_from_world
-        } else {
-            extracted_view
-                .clip_from_world
-                .unwrap_or_else(|| clip_from_view * view_from_world)
-        };
-
-        // Map Frustum type to shader array<vec4<f32>, 6>
-        let frustum = frustum
-            .map(|frustum| frustum.half_spaces.map(|h| h.normal_d()))
-            .unwrap_or([Vec4::ZERO; 6]);
-
-        // Determine the position of the camera used for resolving visibility
-        // ranges (LODs).
-        let lod_view_world_position = match (&extracted_camera, &shadow_lod_origin) {
-            (Some(_), _) | (None, None) => {
-                // If we're rendering a camera directly (i.e. we're not
-                // rendering a shadow map), we use this camera's position as the
-                // LOD view position.
-                extracted_view.world_from_view.translation()
-            }
-            (None, Some(shadow_lod_origin))
-                if extracted_view
-                    .retained_view_entity
-                    .auxiliary_entity
-                    .is_none() =>
+        (None, Some(shadow_lod_origin))
+            if extracted_view
+                .retained_view_entity
+                .auxiliary_entity
+                .is_none() =>
+        {
+            // If this is a shadow map not associated with a camera (a point
+            // light or spot light shadow map), use the shadow LOD origin.
+            shadow_lod_origin.0
+        }
+        (None, Some(shadow_lod_origin)) => {
+            // Otherwise, if we're rendering a shadow map that is associated
+            // with a camera (i.e. a directional light shadow map, at
+            // present), we use the position of that camera as the LOD view
+            // position. This ensures that each rendered object has a shadow
+            // and that no invisible objects have shadows.
+            match extracted_view
+                .retained_view_entity
+                .auxiliary_entity
+                .and_then(|entity| views.get(*entity).ok())
             {
-                // If this is a shadow map not associated with a camera (a point
-                // light or spot light shadow map), use the shadow LOD origin.
-                shadow_lod_origin.0
+                Some((_, _, camera_view, ..)) => camera_view.world_from_view.translation(),
+                None => shadow_lod_origin.0,
             }
-            (None, Some(shadow_lod_origin)) => {
-                // Otherwise, if we're rendering a shadow map that is associated
-                // with a camera (i.e. a directional light shadow map, at
-                // present), we use the position of that camera as the LOD view
-                // position. This ensures that each rendered object has a shadow
-                // and that no invisible objects have shadows.
-                match extracted_view
-                    .retained_view_entity
-                    .auxiliary_entity
-                    .and_then(|entity| views.get(*entity).ok())
-                {
-                    Some((_, _, camera_view, _, _, _, _)) => {
-                        camera_view.world_from_view.translation()
-                    }
-                    None => shadow_lod_origin.0,
-                }
-            }
-        };
+        }
+    };
 
-        let view_uniforms = ViewUniformOffset {
-            offset: writer.write(&ViewUniform {
-                clip_from_world,
-                unjittered_clip_from_world: unjittered_projection * view_from_world,
-                world_from_clip: world_from_view * view_from_clip,
-                world_from_view,
-                view_from_world,
-                clip_from_view,
-                view_from_clip,
-                world_position: extracted_view.world_from_view.translation(),
-                exposure: extracted_camera
-                    .map(|c| c.exposure)
-                    .unwrap_or_else(|| Exposure::default().exposure()),
-                viewport,
-                main_pass_viewport,
-                frustum,
-                lod_view_world_position,
-                color_grading: extracted_view.color_grading.clone().into(),
-                mip_bias: mip_bias.unwrap_or(&MipBias(0.0)).0,
-                frame_count: frame_count.0,
-            }),
-        };
-
-        commands.entity(entity).insert(view_uniforms);
+    ViewUniform {
+        clip_from_world,
+        unjittered_clip_from_world: unjittered_projection * view_from_world,
+        world_from_clip: world_from_view * view_from_clip,
+        world_from_view,
+        view_from_world,
+        clip_from_view,
+        view_from_clip,
+        world_position: extracted_view.world_from_view.translation(),
+        exposure: extracted_camera
+            .map(|c| c.exposure)
+            .unwrap_or_else(|| Exposure::default().exposure()),
+        viewport,
+        main_pass_viewport,
+        frustum,
+        lod_view_world_position,
+        color_grading: extracted_view.color_grading.clone().into(),
+        mip_bias: mip_bias.unwrap_or(&MipBias(0.0)).0,
+        frame_count: frame_count.0,
     }
 }
 
@@ -1721,6 +1811,28 @@ mod tests {
     use bevy_utils::default;
     use wgpu::{ErrorFilter, TextureViewDescriptor};
 
+    #[test]
+    fn direct_uniform_uploads_compare_bits_and_require_valid_offsets() {
+        let mut test = TestView::new(TextureFormat::Rgba8Unorm, TRANSIENT, Msaa::Off);
+        let world = &mut test.world;
+        world.init_resource::<ViewUniforms>();
+        world.init_resource::<FrameCount>();
+        assert_eq!(write_view_uniform_if_changed(world), None);
+        world.run_system_cached(prepare_view_uniforms).unwrap();
+        assert_eq!(write_view_uniform_if_changed(world), Some(false));
+
+        world.entity_mut(test.camera).insert(MipBias(-0.0));
+        assert_eq!(write_view_uniform_if_changed(world), Some(true));
+        assert_eq!(write_view_uniform_if_changed(world), Some(false));
+        world.resource_mut::<FrameCount>().0 += 1;
+        assert_eq!(write_view_uniform_if_changed(world), Some(true));
+
+        world.entity_mut(test.camera).remove::<ViewUniformOffset>();
+        assert_eq!(write_view_uniform_if_changed(world), None);
+        world.run_system_cached(prepare_view_uniforms).unwrap();
+        assert_eq!(write_view_uniform_if_changed(world), Some(false));
+    }
+
     const SRGB_TO_UNORM: [(TextureFormat, TextureFormat); 2] = [
         (TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm),
         (TextureFormat::Bgra8UnormSrgb, TextureFormat::Bgra8Unorm),
@@ -1746,8 +1858,9 @@ mod tests {
 
     impl TestView {
         fn new(target_format: TextureFormat, usages: TextureUsages, msaa: Msaa) -> Self {
-            let (_, adapter, device, _) = create_dummy_renderer();
+            let (_, adapter, device, queue) = create_dummy_renderer();
             let mut world = World::new();
+            world.insert_resource(queue);
             world.insert_resource(adapter);
             world.insert_resource(device);
             world.init_resource::<ClearColor>();
