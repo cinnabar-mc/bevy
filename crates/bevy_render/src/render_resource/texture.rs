@@ -83,9 +83,21 @@ pub struct TextureView {
 
 pub struct SurfaceTexture {
     value: WgpuSurfaceTexture,
+    #[cfg(target_os = "windows")]
+    pub(crate) presenter: Option<(alloc::sync::Arc<crate::renderer::PresentSurface>, bool)>,
 }
 
 impl SurfaceTexture {
+    /// Transfers the drawable to its surface's worker after queue submission.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn present_in_tail(self, queue: RenderQueue) {
+        if let Some((owner, true)) = self.presenter {
+            owner.dispatch(queue, self.value.into_inner());
+        } else {
+            self.present(&queue);
+        }
+    }
+
     pub fn present(self, render_queue: &RenderQueue) {
         render_queue.present(self.value.into_inner());
     }
@@ -112,6 +124,8 @@ impl From<wgpu::SurfaceTexture> for SurfaceTexture {
     fn from(value: wgpu::SurfaceTexture) -> Self {
         SurfaceTexture {
             value: WgpuSurfaceTexture::new(value),
+            #[cfg(target_os = "windows")]
+            presenter: None,
         }
     }
 }

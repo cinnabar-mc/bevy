@@ -9,6 +9,7 @@ use bevy_camera::Viewport;
 use bevy_color::LinearRgba;
 use bevy_utils::default;
 use core::ops::Range;
+use smallvec::SmallVec;
 use wgpu::{IndexFormat, QuerySet, RenderPass};
 
 #[cfg(feature = "detailed_trace")]
@@ -24,13 +25,28 @@ type BufferSliceKey = (BufferId, wgpu::BufferAddress, wgpu::BufferAddress);
 #[derive(Debug, Default)]
 struct DrawState {
     pipeline: Option<RenderPipelineId>,
-    bind_groups: Vec<(Option<BindGroupId>, Vec<u32>)>,
+    bind_groups: SmallVec<[(Option<BindGroupId>, SmallVec<[u32; 4]>); 8]>,
     /// List of vertex buffers by [`BufferId`], offset, and size. See [`DrawState::buffer_slice_key`]
-    vertex_buffers: Vec<Option<BufferSliceKey>>,
+    vertex_buffers: SmallVec<[Option<BufferSliceKey>; 16]>,
     index_buffer: Option<(BufferSliceKey, IndexFormat)>,
 
     /// Stores whether this state is populated or empty for quick state invalidation
     stores_state: bool,
+}
+
+#[test]
+fn dynamic_offsets_survive_spill_and_reset() {
+    let mut state = DrawState::default();
+    state.bind_groups.resize_with(9, Default::default);
+    let id = BindGroupId::new();
+    let offsets = [0, 1, 2, 3, 4];
+    state.set_bind_group(8, id, &offsets);
+    assert!(state.is_bind_group_set(8, id, &offsets));
+    state.set_bind_group(8, id, &offsets[..1]);
+    assert!(!state.is_bind_group_set(8, id, &offsets));
+    assert!(state.is_bind_group_set(8, id, &offsets[..1]));
+    state.reset_tracking();
+    assert!(!state.is_bind_group_set(8, id, &offsets[..1]));
 }
 
 impl DrawState {
@@ -54,7 +70,7 @@ impl DrawState {
         let group = &mut self.bind_groups[index];
         group.0 = Some(bind_group);
         group.1.clear();
-        group.1.extend(dynamic_indices);
+        group.1.extend_from_slice(dynamic_indices);
         self.stores_state = true;
     }
 
@@ -66,7 +82,8 @@ impl DrawState {
         dynamic_indices: &[u32],
     ) -> bool {
         if let Some(current_bind_group) = self.bind_groups.get(index) {
-            current_bind_group.0 == Some(bind_group) && dynamic_indices == current_bind_group.1
+            current_bind_group.0 == Some(bind_group)
+                && dynamic_indices == current_bind_group.1.as_slice()
         } else {
             false
         }
@@ -142,8 +159,8 @@ impl<'a> TrackedRenderPass<'a> {
         let max_vertex_buffers = limits.max_vertex_buffers as usize;
         Self {
             state: DrawState {
-                bind_groups: vec![(None, Vec::new()); max_bind_groups],
-                vertex_buffers: vec![None; max_vertex_buffers],
+                bind_groups: SmallVec::from_elem((None, SmallVec::new()), max_bind_groups),
+                vertex_buffers: SmallVec::from_elem(None, max_vertex_buffers),
                 ..default()
             },
             pass,

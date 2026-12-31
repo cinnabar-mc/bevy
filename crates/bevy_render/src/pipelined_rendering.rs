@@ -2,7 +2,7 @@ use core::panic::AssertUnwindSafe;
 use std::panic::{catch_unwind, resume_unwind};
 
 use alloc::sync::Arc;
-use async_channel::{Receiver, Sender, TryRecvError};
+use async_channel::{Receiver, Sender, TryRecvError, TrySendError};
 use bevy_platform::{cell::SyncCell, time::Instant};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
@@ -48,7 +48,7 @@ pub struct RenderAppChannels {
 #[derive(Debug)]
 struct RenderProgress {
     base: Instant,
-    /// Held from before handoff through the final present, even while extraction runs.
+    /// Held from before handoff through frame-tail dispatch, even while extraction runs.
     tail: async_lock::Mutex<()>,
     /// Nanoseconds after `base` at which the current render update started; 0 while the render
     /// thread holds no render app.
@@ -148,16 +148,9 @@ impl RenderAppChannels {
     /// while the main app was extracting. The render app is then dropped on this thread, where its
     /// non-send data was initialized.
     pub fn send_blocking(&mut self, render_app: SubApp) -> bool {
-        match self.app_to_render_sender.send_blocking(render_app) {
-            Ok(()) => {
-                self.render_app_in_render_thread = true;
-                true
-            }
-            Err(returned) => {
-                drop(returned.into_inner());
-                false
-            }
-        }
+        let sent = send_app(&self.app_to_render_sender, render_app);
+        self.render_app_in_render_thread |= sent;
+        sent
     }
 
     /// Polls for the render app when the render thread is predicted to send it back within the
@@ -193,12 +186,27 @@ impl RenderAppChannels {
         if self.pending_app.get().is_none() {
             let render_app = self.recv_for_extraction().await?;
             if self.progress.tail.try_lock().is_some() {
-                return Some(render_app);
+                return Some(Self::finish_present(render_app));
             }
             *self.pending_app.get() = Some(Box::new(render_app));
         }
         drop(self.progress.tail.lock().await);
-        self.pending_app.get().take().map(|app| *app)
+        self.pending_app
+            .get()
+            .take()
+            .map(|app| Self::finish_present(*app))
+    }
+
+    /// Shutdown receives the app after tail dispatch. Include disabled windows
+    /// whose last present may have no subsequent acquisition to wait for it.
+    fn finish_present(app: SubApp) -> SubApp {
+        #[cfg(target_os = "windows")]
+        for entity in app.world().iter_entities() {
+            if let Some(data) = entity.get::<crate::view::SurfaceData>() {
+                data.wait_for_present();
+            }
+        }
+        app
     }
 
     /// Extraction needs the world back but can overlap the previous frame's presentation.
@@ -422,6 +430,16 @@ fn spin_recv(receiver: &Receiver<SubApp>, budget: Duration) -> Option<SubApp> {
     }
 }
 
+/// Transfer the single in-flight app without constructing a blocking send future
+/// when the receiving slot is already available.
+fn send_app(sender: &Sender<SubApp>, app: SubApp) -> bool {
+    match sender.try_send(app) {
+        Ok(()) => true,
+        Err(TrySendError::Closed(_)) => false,
+        Err(TrySendError::Full(app)) => sender.send_blocking(app).is_ok(),
+    }
+}
+
 /// Runs one render frame, sends the render app back to the main app, then runs the frame tail, so
 /// the tail's work overlaps the next extraction. Returns `false` when the main app is gone.
 ///
@@ -447,7 +465,7 @@ fn update_and_return(
         .tail
         .try_lock()
         .expect("only one render app is in flight");
-    if sender.send_blocking(render_app).is_err() {
+    if !send_app(sender, render_app) {
         return false;
     }
     progress.end();
@@ -460,36 +478,36 @@ fn update_and_return(
 // This function waits for the rendering world to be received,
 // runs extract, and then sends the rendering world back to the render thread.
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
-    app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
-        world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
-            // we use a scope here to run any main thread tasks that the render world still needs to run
-            // while we wait for the render world to be received.
-            // A render app that is already back needs no main thread tasks, so skip the scope
-            // and its task pool wake-ups.
-            let render_app = render_channels
-                .try_recv()
-                .or_else(|| render_channels.try_recv_soon())
-                .or_else(|| {
-                    ComputeTaskPool::get()
-                        .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
+    app_world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
+        // Only borrow the executor on a blocking receive. A ready app needs
+        // neither a task scope nor a main-world executor removal and reinsertion.
+        let render_app = render_channels
+            .try_recv()
+            .or_else(|| render_channels.try_recv_soon())
+            .or_else(|| {
+                ComputeTaskPool::get()
+                    .scope_with_executor(
+                        true,
+                        Some(&world.resource::<MainThreadExecutor>().0),
+                        |s| {
                             // Poll the receive on this thread: the scope ticks it while running
                             // main-thread tasks, and the render thread's send wakes this thread.
                             // Spawning it onto the pool would wake a worker every frame.
                             s.spawn_on_scope(async { render_channels.recv_for_extraction().await });
-                        })
-                        .pop()
-                        .unwrap()
-                });
-            // The render thread is gone if it can neither send the render app back nor take it:
-            // it panicked during the render update, or in its frame tail after returning the app.
-            let sent = render_app.is_some_and(|mut render_app| {
-                render_app.extract(world);
-                render_channels.send_blocking(render_app)
+                        },
+                    )
+                    .pop()
+                    .unwrap()
             });
-            if !sent {
-                world.write_message(AppExit::error());
-            }
+        // The render thread is gone if it can neither send the render app back nor take it:
+        // it panicked during the render update, or in its frame tail after returning the app.
+        let sent = render_app.is_some_and(|mut render_app| {
+            render_app.extract(world);
+            render_channels.send_blocking(render_app)
         });
+        if !sent {
+            world.write_message(AppExit::error());
+        }
     });
 }
 
@@ -504,6 +522,15 @@ mod tests {
     };
 
     const TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn handoff_reports_closed_receiver() {
+        let (sender, receiver) = async_channel::bounded(1);
+        assert!(send_app(&sender, SubApp::new()));
+        let app = receiver.try_recv().unwrap();
+        drop(receiver);
+        assert!(!send_app(&sender, app));
+    }
 
     // The executor must be created and ticked on the synthetic main thread.
     // Keep the test thread free to time out even if shutdown deadlocks.
