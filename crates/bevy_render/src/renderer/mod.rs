@@ -144,7 +144,9 @@ pub fn render_system(
                 .is_some_and(FrameSubmission::is_deferring)
             && world
                 .get_resource::<RenderAdapterInfo>()
-                .is_some_and(|info| info.backend == wgpu::Backend::Vulkan);
+                .is_some_and(|info| {
+                    matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
+                });
         if let Ok((views, mut windows, render_queue)) = present_state.get_mut(world) {
             for (window_entity, mut window) in &mut windows {
                 if window.swap_chain_texture.is_none() {
