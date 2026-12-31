@@ -172,7 +172,9 @@ impl ExtractedWindow {
         self.swap_chain_texture = None;
     }
 
-    fn set_swapchain_texture(&mut self, frame: wgpu::SurfaceTexture, surface: &SurfaceData) {
+    /// Restores an acquired image for reuse by the scheduled render path.
+    pub fn restore_direct_swapchain(&mut self, frame: SurfaceTexture, surface: &SurfaceData) {
+        self.swap_chain_texture_format = Some(surface.configuration.format);
         // `add_srgb_suffix` would give an sRGB view to a non-sRGB format an HDR
         // negotiation chose.
         self.swap_chain_texture_view_format = Some(
@@ -187,17 +189,6 @@ impl ExtractedWindow {
         self.swap_chain_texture_view = Some(TextureView::from(
             frame.texture.create_view(&texture_view_descriptor),
         ));
-        let frame = SurfaceTexture::from(frame);
-        #[cfg(target_os = "windows")]
-        let frame = {
-            let mut frame = frame;
-            // Inline frames also retain the native window until the tail presents.
-            frame.presenter = surface
-                .surface
-                .clone()
-                .map(|owner| (owner, low_latency_mode(surface.configuration.present_mode)));
-            frame
-        };
         self.swap_chain_texture = Some(frame);
     }
 
@@ -458,6 +449,60 @@ impl SurfaceData {
         self.surface.as_deref()
     }
 
+    /// Acquires an image for direct rendering, leaving presentation to the caller.
+    pub fn try_acquire_direct_swapchain(
+        &mut self,
+        window: &mut ExtractedWindow,
+        render_device: &RenderDevice,
+    ) -> Option<SurfaceTexture> {
+        self.acquire_deferred = false;
+        if self.surface.is_none() || self.requires_configuration(window) {
+            window.clear_swapchain_texture();
+            return None;
+        }
+        match self.acquire_texture(window, render_device) {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(self.wrap_texture(frame)),
+            _ => None,
+        }
+    }
+
+    /// Records recovery state before either rendering path consumes the result.
+    fn acquire_texture(
+        &mut self,
+        window: &mut ExtractedWindow,
+        render_device: &RenderDevice,
+    ) -> wgpu::CurrentSurfaceTexture {
+        // Extraction can leave a presented texture's view behind while a window is disabled.
+        window.clear_swapchain_texture();
+        // Acquisition already reports Validation in its result. Capture that error here so
+        // the uncaptured-error handler does not stop rendering before repair can run.
+        // Dropping the guard pops it without waiting on a GPU or browser promise.
+        let validation = render_device
+            .wgpu_device()
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = self.current_texture();
+        drop(validation);
+        self.recovery.observe(&result);
+        result
+    }
+
+    /// Retains the native window until the frame tail presents the image.
+    fn wrap_texture(&self, frame: wgpu::SurfaceTexture) -> SurfaceTexture {
+        let frame = SurfaceTexture::from(frame);
+        #[cfg(target_os = "windows")]
+        let frame = {
+            let mut frame = frame;
+            // Inline frames also retain the native window until the tail presents.
+            frame.presenter = self
+                .surface
+                .clone()
+                .map(|owner| (owner, low_latency_mode(self.configuration.present_mode)));
+            frame
+        };
+        frame
+    }
+
     fn current_texture(&self) -> wgpu::CurrentSurfaceTexture {
         #[cfg(test)]
         if let Some(stub) = &self.acquisition_stub {
@@ -492,7 +537,7 @@ impl SurfaceData {
     }
 
     /// Whether configuration must release every outstanding output view first.
-    pub(super) fn requires_configuration(&self, window: &ExtractedWindow) -> bool {
+    pub fn requires_configuration(&self, window: &ExtractedWindow) -> bool {
         window.size_changed
             || window.present_mode_changed
             || window.color_space_request_changed
@@ -501,7 +546,7 @@ impl SurfaceData {
     }
 
     /// The negotiated output format, including the sRGB view only for SDR.
-    fn output_format(&self) -> TextureFormat {
+    pub fn output_format(&self) -> TextureFormat {
         self.texture_view_format
             .unwrap_or(self.configuration.format)
     }
@@ -728,21 +773,12 @@ fn acquire_swap_chain_texture(
         })[0]
     };
 
-    // Extraction can leave a presented texture's view behind while a window is disabled.
-    window.clear_swapchain_texture();
-    // Acquisition already reports Validation in its result. Capture that error here so
-    // the uncaptured-error handler does not stop rendering before repair can run.
-    // Dropping the guard pops it without waiting on a GPU or browser promise.
-    let validation = render_device
-        .wgpu_device()
-        .push_error_scope(wgpu::ErrorFilter::Validation);
-    let result = surface_data.current_texture();
-    drop(validation);
-    surface_data.recovery.observe(&result);
+    let result = surface_data.acquire_texture(window, render_device);
     match result {
         wgpu::CurrentSurfaceTexture::Success(surface_texture)
         | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
-            window.set_swapchain_texture(surface_texture, surface_data);
+            window
+                .restore_direct_swapchain(surface_data.wrap_texture(surface_texture), surface_data);
         }
         #[cfg(target_os = "linux")]
         wgpu::CurrentSurfaceTexture::Timeout if may_erroneously_timeout() => {
@@ -2238,6 +2274,26 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn direct_acquisition_clears_stale_views_and_records_surface_loss() {
+        let mut test = ConfiguredWindow::new();
+        let device = test.world.resource::<RenderDevice>().clone();
+        let mut query = test
+            .world
+            .query::<(&mut ExtractedWindow, &mut SurfaceData)>();
+        let (mut window, mut surface) = query.get_mut(&mut test.world, test.window).unwrap();
+        surface.acquisition_stub = Some(AcquisitionStub {
+            count: default(),
+            result: || CurrentSurfaceTexture::Lost,
+        });
+        assert!(window.swap_chain_texture_view.is_some());
+        assert!(surface
+            .try_acquire_direct_swapchain(&mut window, &device)
+            .is_none());
+        assert!(window.swap_chain_texture_view.is_none());
+        assert!(surface.needs_reconfiguration());
     }
 
     /// Two cameras on a window prepare without its texture, then share the one acquired after.

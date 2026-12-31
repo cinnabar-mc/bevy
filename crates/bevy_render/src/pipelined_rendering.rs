@@ -457,7 +457,22 @@ fn update_and_return(
         #[cfg(feature = "trace")]
         let _sub_app_span = bevy_log::info_span!("sub app", name = ?RenderApp).entered();
         progress.begin();
-        render_app.update();
+        let handled_directly = render_app
+            .world()
+            .get_resource::<FastRenderFrame>()
+            .is_some_and(|f| f.0)
+            && render_app
+                .world()
+                .get_resource::<DirectFastRenderHook>()
+                .copied()
+                .is_some_and(|hook| (hook.0)(render_app.world_mut()));
+        if handled_directly {
+            if let Some(time_sender) = render_app.world().get_resource::<bevy_time::TimeSender>() {
+                let _ = time_sender.0.try_send(Instant::now());
+            }
+        } else {
+            render_app.update();
+        }
     }
     let tail = render_app
         .world()
@@ -482,6 +497,15 @@ fn update_and_return(
 /// Automatically reset to `FastRenderFrame(false)` before every normal `renderer_extract`.
 #[derive(bevy_ecs::resource::Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastRenderFrame(pub bool);
+
+/// Render-world hook invoked directly by the pipelined render thread on `FastRenderFrame(true)`
+/// frames before `render_app.update()`.
+///
+/// Returning `true` means the hook handled the frame directly (including scheduling any
+/// deferred submission, presentation, and polling on `RenderFrameTail`), so `render_app.update()`
+/// is skipped. Returning `false` falls back to `render_app.update()`.
+#[derive(bevy_ecs::resource::Resource, Clone, Copy)]
+pub struct DirectFastRenderHook(pub fn(&mut World) -> bool);
 
 /// Receives the pipelined render app, marks `FastRenderFrame(true)`, runs `patch` directly
 /// on the render world (completely skipping `ExtractSchedule`), and sends the render app
@@ -588,6 +612,51 @@ mod tests {
     };
 
     const TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn direct_hook_only_bypasses_update_for_handled_fast_frames() {
+        use bevy_ecs::schedule::ScheduleLabel;
+
+        #[derive(Resource)]
+        struct Frame {
+            handle: bool,
+            invoked: bool,
+            updated: bool,
+        }
+
+        for (fast, handle) in [(true, true), (true, false), (false, true)] {
+            let mut app = SubApp::new();
+            app.update_schedule = Some(crate::Render.intern());
+            let (done, completed) = mpsc::channel();
+            let tail = crate::renderer::RenderFrameTail::default();
+            tail.defer(move || done.send(()).unwrap());
+            let (time, ticks) = bevy_time::create_time_channels();
+            app.insert_resource(time)
+                .insert_resource(tail)
+                .insert_resource(FastRenderFrame(fast))
+                .insert_resource(Frame {
+                    handle,
+                    invoked: false,
+                    updated: false,
+                })
+                .insert_resource(DirectFastRenderHook(|world| {
+                    let mut frame = world.resource_mut::<Frame>();
+                    frame.invoked = true;
+                    frame.handle
+                }))
+                .add_systems(crate::Render, |world: &mut World| {
+                    world.resource_mut::<Frame>().updated = true;
+                });
+            let (send, receive) = async_channel::bounded(1);
+            assert!(update_and_return(app, &send, &RenderProgress::new()));
+            let app = receive.try_recv().unwrap();
+            let frame = app.world().resource::<Frame>();
+            assert_eq!(frame.invoked, fast);
+            assert_eq!(frame.updated, !(fast && handle));
+            assert_eq!(ticks.0.try_recv().is_ok(), fast && handle);
+            completed.try_recv().unwrap();
+        }
+    }
 
     #[test]
     fn handoff_reports_closed_receiver() {
