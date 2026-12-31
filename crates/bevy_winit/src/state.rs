@@ -3,7 +3,6 @@ use bevy_app::{App, AppExit, PluginsState};
 use bevy_ecs::{
     change_detection::{DetectChanges, Res},
     entity::Entity,
-    message::MessageCursor,
     prelude::*,
     system::SystemState,
     world::FromWorld,
@@ -594,11 +593,18 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
     }
 }
 
+/// Check retained messages without consuming them or walking the event queues.
+fn has_redraw_request(world: &World) -> bool {
+    world
+        .get_resource::<Messages<RequestRedraw>>()
+        .is_some_and(|events| !events.is_empty())
+        || world
+            .get_resource::<Messages<WindowCloseRequested>>()
+            .is_some_and(|events| !events.is_empty())
+}
+
 impl WinitAppRunnerState {
     fn redraw_requested(&mut self, event_loop: &ActiveEventLoop) {
-        let mut redraw_message_cursor = MessageCursor::<RequestRedraw>::default();
-        let mut close_message_cursor = MessageCursor::<WindowCloseRequested>::default();
-
         let (config, windows) = self.focused_windows_state.get(self.app.world()).unwrap();
         let focused = windows.iter().any(|(_, window)| window.focused);
 
@@ -689,16 +695,15 @@ impl WinitAppRunnerState {
         let begin_frame_time = Instant::now();
 
         if should_update {
-            let (_, windows) = self.focused_windows_state.get(self.app.world()).unwrap();
-            // If no windows exist, this will evaluate to `true`.
-            let all_invisible = windows.iter().all(|w| !w.1.visible);
-
             // Not redrawing, but the timeout elapsed.
             //
             // Additional condition for Windows OS.
             // If no windows are visible, redraw calls will never succeed, which results in no app update calls being performed.
             // This is a temporary solution, full solution is mentioned here: https://github.com/bevyengine/bevy/issues/1343#issuecomment-770091684
-            if !self.ran_update_since_last_redraw || all_invisible {
+            if !self.ran_update_since_last_redraw || {
+                let (_, windows) = self.focused_windows_state.get(self.app.world()).unwrap();
+                windows.iter().all(|(_, window)| !window.visible)
+            } {
                 self.run_app_update();
                 apply_cursors(
                     &mut self.cursor_state,
@@ -711,25 +716,7 @@ impl WinitAppRunnerState {
                 self.redraw_requested = true;
             }
 
-            // Read RequestRedraw events that may have been sent during the update
-            if let Some(app_redraw_events) = self.world().get_resource::<Messages<RequestRedraw>>()
-                && redraw_message_cursor
-                    .read(app_redraw_events)
-                    .last()
-                    .is_some()
-            {
-                self.redraw_requested = true;
-            }
-
-            // Running the app may have produced WindowCloseRequested events that should be processed
-            if let Some(close_request_messages) = self
-                .world()
-                .get_resource::<Messages<WindowCloseRequested>>()
-                && close_message_cursor
-                    .read(close_request_messages)
-                    .last()
-                    .is_some()
-            {
+            if has_redraw_request(self.world()) {
                 self.redraw_requested = true;
             }
 
@@ -1115,6 +1102,25 @@ mod tests {
         assert!(!monitor_refresh_due(&mut deadline, next));
         deadline = None;
         assert!(monitor_refresh_due(&mut deadline, next));
+    }
+
+    #[test]
+    fn retained_redraw_and_close_requests_trigger_redraw_until_expired() {
+        let mut world = World::new();
+        assert!(!has_redraw_request(&world));
+        world.init_resource::<Messages<RequestRedraw>>();
+        world.init_resource::<Messages<WindowCloseRequested>>();
+        world.write_message(RequestRedraw);
+        assert!(has_redraw_request(&world));
+        let mut redraw = world.resource_mut::<Messages<RequestRedraw>>();
+        redraw.update();
+        assert!(has_redraw_request(&world));
+        world.resource_mut::<Messages<RequestRedraw>>().update();
+        assert!(!has_redraw_request(&world));
+        world.write_message(WindowCloseRequested {
+            window: Entity::PLACEHOLDER,
+        });
+        assert!(has_redraw_request(&world));
     }
 
     #[test]

@@ -162,9 +162,8 @@ impl ExtractedWindow {
     }
 
     /// The queue depth to request for this window's surface, before wgpu clamps it.
-    fn requested_frame_latency(&self, mode: wgpu::PresentMode) -> u32 {
-        self.desired_maximum_frame_latency
-            .map_or(if low_latency_mode(mode) { 1 } else { 2 }, NonZero::get)
+    fn requested_frame_latency(&self) -> u32 {
+        self.desired_maximum_frame_latency.map_or(2, NonZero::get)
     }
 
     /// Releases both retained handles before configuring or replacing a surface.
@@ -480,8 +479,7 @@ impl SurfaceData {
     /// Whether `window` requests a queue depth other than the configured one. Compares requests,
     /// so a depth wgpu clamps is not configured again every frame.
     pub(super) fn frame_latency_changed(&self, window: &ExtractedWindow) -> bool {
-        self.configuration.desired_maximum_frame_latency
-            != window.requested_frame_latency(self.configuration.present_mode)
+        self.configuration.desired_maximum_frame_latency != window.requested_frame_latency()
     }
 
     /// Queries the current surface after any pending replacement.
@@ -1076,7 +1074,7 @@ pub fn create_surfaces(
                 height: window.physical_height,
                 usage: TextureUsages::RENDER_ATTACHMENT,
                 present_mode,
-                desired_maximum_frame_latency: window.requested_frame_latency(present_mode),
+                desired_maximum_frame_latency: window.requested_frame_latency(),
                 alpha_mode: match window.alpha_mode {
                     CompositeAlphaMode::Auto => wgpu::CompositeAlphaMode::Auto,
                     CompositeAlphaMode::Opaque => wgpu::CompositeAlphaMode::Opaque,
@@ -1138,8 +1136,7 @@ pub fn create_surfaces(
             };
             data.configuration.width = window.physical_width;
             data.configuration.height = window.physical_height;
-            data.configuration.desired_maximum_frame_latency =
-                window.requested_frame_latency(present_mode);
+            data.configuration.desired_maximum_frame_latency = window.requested_frame_latency();
             data.configuration.present_mode = present_mode;
             let renegotiate = window.color_space_request_changed || data.needs_reconfiguration();
             data.renegotiate(&caps, &window.display_target, renegotiate);
@@ -1869,20 +1866,22 @@ mod tests {
     }
 
     #[test]
-    fn frame_latency_follows_the_negotiated_mode_unless_overridden() {
+    fn frame_latency_defaults_to_two_and_honors_explicit_depths() {
         let mut test = ConfiguredWindow::new();
         let mut window = test.extracted_window();
-        window.present_mode = PresentMode::AutoNoVsync;
-        for (mode, depth) in [
-            (wgpu::PresentMode::Immediate, 1),
-            (wgpu::PresentMode::Mailbox, 1),
-            (wgpu::PresentMode::Fifo, 2),
-            (wgpu::PresentMode::FifoRelaxed, 2),
+        for mode in [
+            PresentMode::Immediate,
+            PresentMode::Mailbox,
+            PresentMode::Fifo,
+            PresentMode::AutoNoVsync,
         ] {
+            window.present_mode = mode;
             window.desired_maximum_frame_latency = None;
-            assert_eq!(window.requested_frame_latency(mode), depth);
-            window.desired_maximum_frame_latency = frame_latency(3);
-            assert_eq!(window.requested_frame_latency(mode), 3);
+            assert_eq!(window.requested_frame_latency(), 2);
+            for depth in [1, 3] {
+                window.desired_maximum_frame_latency = frame_latency(depth);
+                assert_eq!(window.requested_frame_latency(), depth);
+            }
         }
     }
 
