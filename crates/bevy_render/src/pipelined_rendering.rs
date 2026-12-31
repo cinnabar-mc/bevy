@@ -488,10 +488,15 @@ pub struct FastRenderFrame(pub bool);
 /// back to the render thread. Returns `false` if the render thread is gone or pipelined
 /// rendering is inactive.
 pub fn run_fast_render_frame(main_world: &mut World, patch: impl FnOnce(&mut World)) -> bool {
+    // Drain any timestamp left by the previous full frame before blocking on the
+    // currently in-flight render frame's `send_time`.
+    if let Some(receiver) = main_world.get_resource::<bevy_time::TimeReceiver>() {
+        while receiver.0.try_recv().is_ok() {}
+    }
     handoff(main_world, |main_world, render_app| {
-        // The previous render frame's `send_time` has completed before `render_app` returned.
-        // Drain `TimeReceiver` here while the render thread is idle so the next `send_time`
-        // can never observe a full bounded channel.
+        // The just-completed render frame's `send_time` has now run before `render_app`
+        // returned. Drain `TimeReceiver` again while the render thread is idle so the
+        // upcoming fast frame's `send_time` always sees an empty bounded channel.
         if let Some(receiver) = main_world.get_resource::<bevy_time::TimeReceiver>() {
             while receiver.0.try_recv().is_ok() {}
         }
