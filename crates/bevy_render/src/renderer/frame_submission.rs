@@ -116,27 +116,18 @@ impl FrameSubmission {
 /// buffers right after the submission. Once a submission of this frame is deferred, every later
 /// one is too, whatever changed since, so none of them reaches the queue ahead of it.
 pub fn frame_tail_submission(world: &World) -> Option<(RenderFrameTail, FrameSubmission)> {
-    let deferring = world
-        .get_resource::<FrameSubmission>()
-        .is_some_and(FrameSubmission::is_deferring);
-    if deferring {
-        return Some((
-            world.get_resource::<RenderFrameTail>()?.clone(),
-            world.get_resource::<FrameSubmission>()?.clone(),
-        ));
-    }
-    if !world.contains_resource::<SubmitInFrameTail>()
-        || !world.contains_resource::<FrameTailOnRenderThread>()
-        || world.contains_resource::<crate::diagnostic::internal::DiagnosticsRecorder>()
-        || crate::view::screenshot::has_screenshot_commands(world)
-        || crate::gpu_readback::has_readback_commands(world)
+    let submission = world.get_resource::<FrameSubmission>()?;
+    let tail = world.get_resource::<RenderFrameTail>()?;
+    if !submission.is_deferring()
+        && (!world.contains_resource::<SubmitInFrameTail>()
+            || !world.contains_resource::<FrameTailOnRenderThread>()
+            || world.contains_resource::<crate::diagnostic::internal::DiagnosticsRecorder>()
+            || crate::view::screenshot::has_screenshot_commands(world)
+            || crate::gpu_readback::has_readback_commands(world))
     {
         return None;
     }
-    Some((
-        world.get_resource::<RenderFrameTail>()?.clone(),
-        world.get_resource::<FrameSubmission>()?.clone(),
-    ))
+    Some((tail.clone(), submission.clone()))
 }
 
 #[cfg(test)]

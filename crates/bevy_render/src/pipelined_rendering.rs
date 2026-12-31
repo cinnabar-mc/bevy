@@ -2,7 +2,7 @@ use core::panic::AssertUnwindSafe;
 use std::panic::{catch_unwind, resume_unwind};
 
 use alloc::sync::Arc;
-use async_channel::{Receiver, Sender, TryRecvError};
+use async_channel::{Receiver, Sender, TryRecvError, TrySendError};
 use bevy_platform::{cell::SyncCell, time::Instant};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
@@ -148,16 +148,9 @@ impl RenderAppChannels {
     /// while the main app was extracting. The render app is then dropped on this thread, where its
     /// non-send data was initialized.
     pub fn send_blocking(&mut self, render_app: SubApp) -> bool {
-        match self.app_to_render_sender.send_blocking(render_app) {
-            Ok(()) => {
-                self.render_app_in_render_thread = true;
-                true
-            }
-            Err(returned) => {
-                drop(returned.into_inner());
-                false
-            }
-        }
+        let sent = send_app(&self.app_to_render_sender, render_app);
+        self.render_app_in_render_thread |= sent;
+        sent
     }
 
     /// Polls for the render app when the render thread is predicted to send it back within the
@@ -437,6 +430,16 @@ fn spin_recv(receiver: &Receiver<SubApp>, budget: Duration) -> Option<SubApp> {
     }
 }
 
+/// Transfer the single in-flight app without constructing a blocking send future
+/// when the receiving slot is already available.
+fn send_app(sender: &Sender<SubApp>, app: SubApp) -> bool {
+    match sender.try_send(app) {
+        Ok(()) => true,
+        Err(TrySendError::Closed(_)) => false,
+        Err(TrySendError::Full(app)) => sender.send_blocking(app).is_ok(),
+    }
+}
+
 /// Runs one render frame, sends the render app back to the main app, then runs the frame tail, so
 /// the tail's work overlaps the next extraction. Returns `false` when the main app is gone.
 ///
@@ -462,7 +465,7 @@ fn update_and_return(
         .tail
         .try_lock()
         .expect("only one render app is in flight");
-    if sender.send_blocking(render_app).is_err() {
+    if !send_app(sender, render_app) {
         return false;
     }
     progress.end();
@@ -519,6 +522,15 @@ mod tests {
     };
 
     const TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn handoff_reports_closed_receiver() {
+        let (sender, receiver) = async_channel::bounded(1);
+        assert!(send_app(&sender, SubApp::new()));
+        let app = receiver.try_recv().unwrap();
+        drop(receiver);
+        assert!(!send_app(&sender, app));
+    }
 
     // The executor must be created and ticked on the synthetic main thread.
     // Keep the test thread free to time out even if shutdown deadlocks.

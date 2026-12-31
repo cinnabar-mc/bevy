@@ -22,10 +22,11 @@ pub struct RenderFrameTail(Arc<Mutex<FrameCallbacks>>);
 impl RenderFrameTail {
     /// Runs `work` once this frame's render schedule has finished.
     pub fn defer(&self, work: impl FnOnce() + Send + 'static) {
+        let work = Box::new(work);
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(Box::new(work));
+            .push(work);
     }
 
     /// Runs and removes the queued work, in queue order.
