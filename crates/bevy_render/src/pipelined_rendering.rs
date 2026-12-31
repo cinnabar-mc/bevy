@@ -487,11 +487,14 @@ pub struct FastRenderFrame(pub bool);
 /// on the render world (completely skipping `ExtractSchedule`), and sends the render app
 /// back to the render thread. Returns `false` if the render thread is gone or pipelined
 /// rendering is inactive.
-pub fn run_fast_render_frame(
-    main_world: &mut World,
-    patch: impl FnOnce(&mut World),
-) -> bool {
-    handoff(main_world, |_, render_app| {
+pub fn run_fast_render_frame(main_world: &mut World, patch: impl FnOnce(&mut World)) -> bool {
+    handoff(main_world, |main_world, render_app| {
+        // The previous render frame's `send_time` has completed before `render_app` returned.
+        // Drain `TimeReceiver` here while the render thread is idle so the next `send_time`
+        // can never observe a full bounded channel.
+        if let Some(receiver) = main_world.get_resource::<bevy_time::TimeReceiver>() {
+            while receiver.0.try_recv().is_ok() {}
+        }
         let world = render_app.world_mut();
         world.insert_resource(FastRenderFrame(true));
         world
@@ -514,6 +517,15 @@ fn reset_replay_windows(mut windows: bevy_ecs::prelude::Query<&mut crate::view::
 
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
     if !handoff(app_world, |world, render_app| {
+        // If a fast-replay frame finished `send_time` after this full frame's `First`
+        // `time_system`, drain that unconsumed timestamp before submitting the full frame.
+        let was_fast = render_app
+            .world()
+            .get_resource::<FastRenderFrame>()
+            .is_some_and(|frame| frame.0);
+        if was_fast && let Some(receiver) = world.get_resource::<bevy_time::TimeReceiver>() {
+            while receiver.0.try_recv().is_ok() {}
+        }
         render_app
             .world_mut()
             .insert_resource(FastRenderFrame(false));
