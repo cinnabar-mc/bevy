@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use crate::pipelined_rendering::FastRenderFrame;
 use crate::{
     gpu_readback,
     render_asset::RenderAssets,
@@ -144,7 +146,22 @@ impl RenderScreenshotTargets {
 }
 
 #[derive(Resource, Deref, DerefMut, Default)]
-struct RenderScreenshotsPrepared(EntityHashMap<ScreenshotPreparedState>);
+struct RenderScreenshotsPrepared {
+    #[deref]
+    states: EntityHashMap<ScreenshotPreparedState>,
+    pending: VecDeque<(Entity, NormalizedRenderTarget)>,
+}
+
+/// Release the previous frame's captures while preserving requests awaiting recovery.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn reset_replay_screenshots(world: &mut World) {
+    if let Some(mut targets) = world.get_resource_mut::<RenderScreenshotTargets>() {
+        targets.clear();
+    }
+    if let Some(mut prepared) = world.get_resource_mut::<RenderScreenshotsPrepared>() {
+        prepared.clear();
+    }
+}
 
 #[derive(Resource, Deref, DerefMut)]
 struct RenderScreenshotsSender(Sender<ScreenshotCaptured>);
@@ -298,14 +315,21 @@ pub fn trigger_screenshots(
 ) {
     let captured_screenshots = captured_screenshots.lock().unwrap();
     while let Ok(captured) = captured_screenshots.try_recv() {
-        commands.entity(captured.entity).insert(Captured);
-        commands.trigger(captured);
+        commands.queue(move |world: &mut World| {
+            let Ok(mut entity) = world.get_entity_mut(captured.entity) else {
+                return;
+            };
+            if entity.contains::<Screenshot>() && !entity.contains::<Captured>() {
+                entity.insert(Captured);
+                world.trigger(captured);
+            }
+        });
     }
 }
 
 fn extract_screenshots(
     mut targets: ResMut<RenderScreenshotTargets>,
-    prepared: Res<RenderScreenshotsPrepared>,
+    mut prepared: ResMut<RenderScreenshotsPrepared>,
     mut main_world: ResMut<MainWorld>,
     mut system_state: Local<
         Option<
@@ -317,13 +341,9 @@ fn extract_screenshots(
         >,
     >,
     mut seen_targets: Local<HashSet<NormalizedRenderTarget>>,
-    mut pending: Local<VecDeque<(Entity, NormalizedRenderTarget)>>,
 ) {
-    // Submitted requests belong to asynchronous readback; canceled requests no longer own
-    // observers. All other requests retain their place until preparation succeeds.
-    pending.retain(|(entity, _)| {
-        !prepared.contains_key(entity) && main_world.get::<Screenshot>(*entity).is_some()
-    });
+    let pending = &mut prepared.pending;
+    pending.retain(|(entity, _)| main_world.get::<Screenshot>(*entity).is_some());
     if system_state.is_none() {
         *system_state = Some(SystemState::new(&mut main_world));
     }
@@ -360,6 +380,7 @@ fn extract_screenshots(
 }
 
 fn prepare_screenshots(
+    #[cfg(not(target_family = "wasm"))] fast: Option<Res<FastRenderFrame>>,
     targets: Res<RenderScreenshotTargets>,
     mut prepared: ResMut<RenderScreenshotsPrepared>,
     window_surfaces: Query<(MainEntity, &ExtractedWindow, &SurfaceData)>,
@@ -372,6 +393,10 @@ fn prepare_screenshots(
     mut view_target_attachments: ResMut<ViewTargetAttachments>,
 ) {
     prepared.clear();
+    #[cfg(not(target_family = "wasm"))]
+    if fast.is_some_and(|frame| frame.0) {
+        return;
+    }
     for (entity, target) in targets.iter() {
         match target {
             NormalizedRenderTarget::Window(window) => {
@@ -456,6 +481,10 @@ fn prepare_screenshots(
             }
         }
     }
+
+    // Retire successful requests before a replay can discard their GPU state.
+    let RenderScreenshotsPrepared { states, pending } = &mut *prepared;
+    pending.retain(|(entity, _)| !states.contains_key(entity));
 }
 
 fn prepare_screenshot_state(
@@ -949,6 +978,31 @@ mod recovery_tests {
 mod tests {
     use super::*;
     use bevy_ecs::{entity_disabling::Disabled, schedule::Schedule};
+
+    #[test]
+    fn duplicate_capture_after_despawn_is_ignored() {
+        let mut world = World::new();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        world.insert_resource(CapturedScreenshots(Arc::new(Mutex::new(receiver))));
+        let entity = world.spawn(Screenshot::primary_window()).id();
+        let mut delivery = Schedule::default();
+        delivery.add_systems(trigger_screenshots);
+        let mut cleanup = Schedule::default();
+        cleanup.add_systems(clear_screenshots);
+        let capture = || ScreenshotCaptured {
+            entity,
+            frame_count: 0,
+            image: Image::default(),
+        };
+        sender.send(capture()).unwrap();
+        delivery.run(&mut world);
+        assert!(world.get::<Captured>(entity).is_some());
+        cleanup.run(&mut world);
+        assert!(world.get_entity(entity).is_err());
+        world.add_observer(|_: On<ScreenshotCaptured>| -> () { panic!("duplicate capture") });
+        sender.send(capture()).unwrap();
+        delivery.run(&mut world);
+    }
 
     #[test]
     fn clearing_despawns_only_captured_screenshots() {

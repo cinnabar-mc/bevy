@@ -250,6 +250,32 @@ impl<T: ShaderType> DynamicUniformBuffer<T> {
         self.changed = true;
     }
 
+    /// Uses the same dynamic offsets for CPU staging and queue-backed writers.
+    pub(crate) fn device_alignment(device: &RenderDevice) -> u64 {
+        if cfg!(target_abi = "sim") {
+            // On iOS simulator on silicon macs, metal validation check that the host OS alignment
+            // is respected, but the device reports the correct value for iOS, which is smaller.
+            // Use the larger value.
+            // See https://github.com/gfx-rs/wgpu/issues/7057 - remove if it's not needed anymore.
+            256
+        } else {
+            device.limits().min_uniform_buffer_offset_alignment as u64
+        }
+    }
+
+    /// Bytes queued by the next call to `write_buffer`.
+    pub(crate) fn staged_bytes(&self) -> &[u8] {
+        self.scratch.as_ref()
+    }
+
+    /// Whether uploading the staged bytes would preserve existing bindings.
+    pub(crate) fn can_reuse_buffer(&self) -> bool {
+        !self.changed
+            && self
+                .buffer()
+                .is_some_and(|buffer| buffer.size() >= self.staged_bytes().len() as u64)
+    }
+
     /// Creates a writer that can be used to directly write elements into the target buffer.
     ///
     /// This method uses less memory and performs fewer memory copies using over [`push`] and [`write_buffer`].
@@ -272,15 +298,7 @@ impl<T: ShaderType> DynamicUniformBuffer<T> {
         device: &RenderDevice,
         queue: &'a RenderQueue,
     ) -> Option<DynamicUniformBufferWriter<T>> {
-        let alignment = if cfg!(target_abi = "sim") {
-            // On iOS simulator on silicon macs, metal validation check that the host OS alignment
-            // is respected, but the device reports the correct value for iOS, which is smaller.
-            // Use the larger value.
-            // See https://github.com/gfx-rs/wgpu/issues/7057 - remove if it's not needed anymore.
-            AlignmentValue::new(256)
-        } else {
-            AlignmentValue::new(device.limits().min_uniform_buffer_offset_alignment as u64)
-        };
+        let alignment = AlignmentValue::new(Self::device_alignment(device));
 
         let mut capacity = self.buffer.as_deref().map(wgpu::Buffer::size).unwrap_or(0);
         let size = alignment

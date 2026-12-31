@@ -188,6 +188,19 @@ impl PendingCommandBuffers {
         }
     }
 
+    /// Records a frame submission made directly on the queue (such as a raw-HAL fast replay),
+    /// suppressing the idle empty-frame flush and preserving its waitable index.
+    pub fn record_external_submission(&mut self, index: SubmissionIndex) {
+        self.inner().finished_any = true;
+        self.record_submission(Some(index));
+    }
+
+    /// Marks work deferred through [`FrameSubmission::defer_submit`] so the idle
+    /// flush does not emit an extra empty submission.
+    pub fn mark_external_deferred(&mut self) {
+        self.inner().finished_any = true;
+    }
+
     /// Moves every pending command buffer and encoder into `tail`, which finishes them and submits
     /// them to `queue` in one submission after the render app is handed back. The submission's
     /// index goes to `submission`, which also holds work that must follow it until then.
@@ -213,14 +226,11 @@ impl PendingCommandBuffers {
             inner.finished_any = true;
             let commands = core::mem::take(&mut inner.commands);
             let queue = queue.clone();
-            let sequence = submission.begin_deferred();
-            let submission = submission.clone();
-            tail.defer(move || {
+            submission.defer_submit(tail, move || {
                 #[cfg(feature = "trace")]
                 let _span = info_span!("frame_tail_submit", count = commands.len()).entered();
                 let encoders = encoder_count(&commands);
-                let index = queue.submit(finish_commands(commands.into_iter(), encoders));
-                submission.finish_deferred(sequence, index);
+                queue.submit(finish_commands(commands.into_iter(), encoders))
             });
         }
     }

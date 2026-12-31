@@ -90,7 +90,7 @@ pub struct SurfaceTexture {
 impl SurfaceTexture {
     /// Transfers the drawable to its surface's worker after queue submission.
     #[cfg(target_os = "windows")]
-    pub(crate) fn present_in_tail(self, queue: RenderQueue) {
+    pub fn present_in_tail(self, queue: RenderQueue) {
         if let Some((owner, true)) = self.presenter {
             owner.dispatch(queue, self.value.into_inner());
         } else {

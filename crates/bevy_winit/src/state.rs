@@ -593,6 +593,22 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
     }
 }
 
+/// Offer steady-state redraws to the app after forwarding this update's events.
+fn try_fast_frame(
+    world: &mut World,
+    startup: u32,
+    lifecycle: AppLifecycle,
+    previous: AppLifecycle,
+) -> bool {
+    startup == 0
+        && lifecycle == AppLifecycle::Running
+        && lifecycle == previous
+        && world
+            .get_resource::<bevy_app::FastFrameHook>()
+            .copied()
+            .is_some_and(|hook| (hook.0)(world))
+}
+
 /// Check retained messages without consuming them or walking the event queues.
 fn has_redraw_request(world: &World) -> bool {
     world
@@ -610,6 +626,8 @@ impl WinitAppRunnerState {
 
         let mut update_mode = config.update_mode(focused);
         let mut should_update = self.should_update(update_mode);
+        let startup = self.startup_forced_updates;
+        let previous = self.previous_lifecycle;
 
         if self.startup_forced_updates > 0 {
             self.startup_forced_updates -= 1;
@@ -704,13 +722,17 @@ impl WinitAppRunnerState {
                 let (_, windows) = self.focused_windows_state.get(self.app.world()).unwrap();
                 windows.iter().all(|(_, window)| !window.visible)
             } {
-                self.run_app_update();
-                apply_cursors(
-                    &mut self.cursor_state,
-                    self.app.world_mut(),
-                    #[cfg(feature = "custom_cursor")]
-                    event_loop,
-                );
+                self.reset_on_update();
+                self.forward_bevy_events();
+                if !try_fast_frame(self.app.world_mut(), startup, self.lifecycle, previous) {
+                    self.run_app_update_after_events();
+                    apply_cursors(
+                        &mut self.cursor_state,
+                        self.app.world_mut(),
+                        #[cfg(feature = "custom_cursor")]
+                        event_loop,
+                    );
+                }
                 self.ran_update_since_last_redraw = true;
             } else {
                 self.redraw_requested = true;
@@ -863,11 +885,7 @@ impl WinitAppRunnerState {
         handle_event && self.lifecycle.is_active()
     }
 
-    fn run_app_update(&mut self) {
-        self.reset_on_update();
-
-        self.forward_bevy_events();
-
+    fn run_app_update_after_events(&mut self) {
         if self.app.plugins_state() == PluginsState::Cleaned {
             self.app.update();
         }
@@ -1086,9 +1104,24 @@ pub(crate) fn react_to_scale_factor_change(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use bevy_app::Update;
 
-    use super::*;
+    #[test]
+    fn fast_frame_requires_a_steady_running_redraw_and_hook_consent() {
+        use AppLifecycle::{Idle, Running, Suspended};
+        let mut world = World::new();
+        assert!(!try_fast_frame(&mut world, 0, Running, Running));
+        world.insert_resource(bevy_app::FastFrameHook(|world| {
+            world.remove_resource::<bevy_app::FastFrameHook>().is_some()
+        }));
+        assert!(!try_fast_frame(&mut world, 1, Running, Running));
+        assert!(!try_fast_frame(&mut world, 0, Running, Idle));
+        assert!(!try_fast_frame(&mut world, 0, Suspended, Suspended));
+        assert!(try_fast_frame(&mut world, 0, Running, Running));
+        world.insert_resource(bevy_app::FastFrameHook(|_| false));
+        assert!(!try_fast_frame(&mut world, 0, Running, Running));
+    }
 
     #[cfg(target_os = "windows")]
     #[test]
