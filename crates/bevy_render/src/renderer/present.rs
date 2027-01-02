@@ -5,9 +5,40 @@ use bevy_window::RawHandleWrapper;
 use std::{
     sync::{mpsc, Mutex, OnceLock, PoisonError},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 type Frame = (RenderQueue, wgpu::SurfaceTexture);
+
+/// Polls briefly after activity, then sleeps until delivery or disconnection.
+fn receive<T>(receiver: &mpsc::Receiver<T>, active_since: Instant) -> Result<T, mpsc::RecvError> {
+    while active_since.elapsed() < Duration::from_micros(50) {
+        match receiver.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
+            Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+        }
+    }
+    receiver.recv()
+}
+
+/// Raises only the calling worker's scheduling priority when Windows permits it.
+#[cfg(windows)]
+fn raise_present_priority() {
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+    }
+    // SAFETY: The pseudo-handle is used on the calling thread and needs no close.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } == 0 {
+        bevy_log::warn!(
+            "Unable to raise present priority: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
 
 /// Both the ECS component and the deferred tail own this surface. In particular,
 /// extraction may despawn the window before the tail even starts. Field drop order
@@ -72,7 +103,7 @@ struct Worker<T> {
     jobs: Option<mpsc::SyncSender<T>>,
     finished: mpsc::Receiver<()>,
     thread: Option<JoinHandle<()>>,
-    pending: bool,
+    pending: Option<Instant>,
 }
 
 impl<T: Send + 'static> Worker<T> {
@@ -83,18 +114,22 @@ impl<T: Send + 'static> Worker<T> {
         let thread = thread::Builder::new()
             .name("Present thread".into())
             .spawn(move || {
-                while let Ok(job) = receiver.recv() {
+                #[cfg(windows)]
+                raise_present_priority();
+                let mut next = receiver.recv();
+                while let Ok(job) = next {
                     run(job);
                     if done.send(()).is_err() {
                         break;
                     }
+                    next = receive(&receiver, Instant::now());
                 }
             })?;
         Ok(Self {
             jobs: Some(jobs),
             finished,
             thread: Some(thread),
-            pending: false,
+            pending: None,
         })
     }
 
@@ -106,14 +141,14 @@ impl<T: Send + 'static> Worker<T> {
             .unwrap()
             .send(job)
             .expect("present thread stopped");
-        self.pending = true;
+        self.pending = Some(Instant::now());
     }
 
     /// Returns immediately when this surface has no outstanding presentation.
     fn drain(&mut self) {
-        if self.pending {
-            self.finished.recv().expect("present thread stopped");
-            self.pending = false;
+        if let Some(submitted) = self.pending {
+            receive(&self.finished, submitted).expect("present thread stopped");
+            self.pending = None;
         }
     }
 }
@@ -134,6 +169,16 @@ impl<T> Drop for Worker<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_delivers_queued_frame_before_reporting_shutdown() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(7).unwrap();
+        drop(sender);
+        let active = Instant::now();
+        assert_eq!(receive(&receiver, active), Ok(7));
+        assert_eq!(receive(&receiver, active), Err(mpsc::RecvError));
+    }
 
     #[test]
     fn drain_and_shutdown_finish_their_frames_in_order() {
