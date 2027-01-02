@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use async_channel::{Receiver, Sender, TryRecvError, TrySendError};
 use bevy_platform::{cell::SyncCell, time::Instant};
 use core::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -56,6 +56,8 @@ struct RenderProgress {
     /// Running average of the time from the start of an update to the render app being sent back,
     /// in nanoseconds; 0 until the first update.
     average: AtomicU64,
+    /// True while the main thread is waiting for the render app or shutting down.
+    main_waiting: AtomicBool,
 }
 
 impl RenderProgress {
@@ -65,6 +67,7 @@ impl RenderProgress {
             tail: async_lock::Mutex::new(()),
             started: AtomicU64::new(0),
             average: AtomicU64::new(0),
+            main_waiting: AtomicBool::new(false),
         }
     }
 
@@ -183,6 +186,7 @@ impl RenderAppChannels {
     /// Receives the render app and waits for its frame tail so shutdown can retire window surfaces.
     /// Returns `None` if the render thread disconnected before handoff.
     pub async fn recv(&mut self) -> Option<SubApp> {
+        let _waiting = WaitingGuard::enter(self.progress.clone());
         if self.pending_app.get().is_none() {
             let render_app = self.recv_for_extraction().await?;
             if self.progress.tail.try_lock().is_some() {
@@ -232,6 +236,7 @@ impl RenderAppChannels {
 
 impl Drop for RenderAppChannels {
     fn drop(&mut self) {
+        self.progress.main_waiting.store(true, Ordering::Release);
         let wait = self.render_app_in_render_thread || self.progress.tail.try_lock().is_none();
         if wait || self.pending_app.get().is_some() {
             // The render world's non-send data was initialized on the main thread,
@@ -443,8 +448,30 @@ fn send_app(sender: &Sender<SubApp>, app: SubApp) -> bool {
     }
 }
 
+/// Maximum autonomous replay frames the render thread may run before returning the render app.
+const MAX_AUTONOMOUS_FRAMES: usize = 12;
+
+/// Clears `main_waiting` once the main thread receives the render app or unwinds.
+struct WaitingGuard(Arc<RenderProgress>);
+
+impl WaitingGuard {
+    fn enter(progress: Arc<RenderProgress>) -> Self {
+        progress.main_waiting.store(true, Ordering::Release);
+        Self(progress)
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        self.0.main_waiting.store(false, Ordering::Release);
+    }
+}
+
 /// Runs one render frame, sends the render app back to the main app, then runs the frame tail, so
-/// the tail's work overlaps the next extraction. Returns `false` when the main app is gone.
+/// the tail's work overlaps the next extraction. When the main thread is still busy (e.g. during a
+/// simulation tick) and [`AutonomousFastRenderHook`] is installed, the render thread may present
+/// bounded autonomous replay frames before returning the render app. Returns `false` when the main
+/// app is gone.
 ///
 /// `progress` times the update up to the send, which is when the main app gets the render app
 /// back; the frame tail runs after that and is not part of the prediction.
@@ -474,10 +501,41 @@ fn update_and_return(
             render_app.update();
         }
     }
-    let tail = render_app
+    let mut tail = render_app
         .world()
         .get_resource::<crate::renderer::RenderFrameTail>()
         .cloned();
+    if !progress.main_waiting.load(Ordering::Acquire)
+        && !sender.is_closed()
+        && let Some(auto_hook) = render_app
+            .world()
+            .get_resource::<AutonomousFastRenderHook>()
+            .copied()
+    {
+        for _ in 0..MAX_AUTONOMOUS_FRAMES {
+            if let Some(frame_tail) = tail.take() {
+                let _presenting = progress
+                    .tail
+                    .try_lock()
+                    .expect("only one render app is in flight");
+                frame_tail.run();
+            }
+            if progress.main_waiting.load(Ordering::Acquire) || sender.is_closed() {
+                break;
+            }
+            progress.begin();
+            if !(auto_hook.0)(render_app.world_mut()) {
+                break;
+            }
+            tail = render_app
+                .world()
+                .get_resource::<crate::renderer::RenderFrameTail>()
+                .cloned();
+            if progress.main_waiting.load(Ordering::Acquire) || sender.is_closed() {
+                break;
+            }
+        }
+    }
     // Publish the barrier before the app. Unwinding a panicking tail releases it too.
     let _presenting = progress
         .tail
@@ -506,6 +564,15 @@ pub struct FastRenderFrame(pub bool);
 /// is skipped. Returning `false` falls back to `render_app.update()`.
 #[derive(bevy_ecs::resource::Resource, Clone, Copy)]
 pub struct DirectFastRenderHook(pub fn(&mut World) -> bool);
+
+/// Render-world hook invoked by the pipelined render thread when the main thread is still busy
+/// after a render frame finishes, allowing bounded autonomous replay frames without waiting for
+/// the main thread's next handoff.
+///
+/// Returning `true` means one autonomous frame was scheduled on `RenderFrameTail`; returning
+/// `false` stops autonomous replay immediately and returns the render app to the main thread.
+#[derive(bevy_ecs::resource::Resource, Clone, Copy)]
+pub struct AutonomousFastRenderHook(pub fn(&mut World) -> bool);
 
 /// Receives the pipelined render app, marks `FastRenderFrame(true)`, runs `patch` directly
 /// on the render world (completely skipping `ExtractSchedule`), and sends the render app
@@ -571,10 +638,9 @@ fn handoff(app_world: &mut World, prepare: impl FnOnce(&mut World, &mut SubApp))
         .try_resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
             // Only borrow the executor on a blocking receive. A ready app needs
             // neither a task scope nor a main-world executor removal and reinsertion.
-            let render_app = render_channels
-                .try_recv()
-                .or_else(|| render_channels.try_recv_soon())
-                .or_else(|| {
+            let render_app = render_channels.try_recv().or_else(|| {
+                let _waiting = WaitingGuard::enter(render_channels.progress.clone());
+                render_channels.try_recv_soon().or_else(|| {
                     ComputeTaskPool::get()
                         .scope_with_executor(
                             true,
@@ -590,7 +656,8 @@ fn handoff(app_world: &mut World, prepare: impl FnOnce(&mut World, &mut SubApp))
                         )
                         .pop()
                         .unwrap()
-                });
+                })
+            });
             // The render thread is gone if it can neither send the render app back nor take it:
             // it panicked during the render update, or in its frame tail after returning the app.
             render_app.is_some_and(|mut render_app| {
@@ -656,6 +723,64 @@ mod tests {
             assert_eq!(ticks.0.try_recv().is_ok(), fast && handle);
             completed.try_recv().unwrap();
         }
+    }
+
+    #[test]
+    fn autonomous_hook_runs_while_main_is_busy_and_yields_when_waiting() {
+        use core::sync::atomic::AtomicUsize;
+
+        #[derive(Resource)]
+        struct Counter {
+            runs: Arc<AtomicUsize>,
+            tails: Arc<AtomicUsize>,
+            stop_after: usize,
+            waiting: Arc<RenderProgress>,
+        }
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tails = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::new(RenderProgress::new());
+        let mut app = SubApp::new();
+        let tail = crate::renderer::RenderFrameTail::default();
+        let initial_tails = tails.clone();
+        tail.defer(move || {
+            initial_tails.fetch_add(1, Ordering::Relaxed);
+        });
+        app.insert_resource(tail)
+            .insert_resource(FastRenderFrame(true))
+            .insert_resource(Counter {
+                runs: runs.clone(),
+                tails: tails.clone(),
+                stop_after: 3,
+                waiting: progress.clone(),
+            })
+            .insert_resource(DirectFastRenderHook(|_| true))
+            .insert_resource(AutonomousFastRenderHook(|world| {
+                let count = world
+                    .resource::<Counter>()
+                    .runs
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                let tails = world.resource::<Counter>().tails.clone();
+                world
+                    .resource::<crate::renderer::RenderFrameTail>()
+                    .defer(move || {
+                        tails.fetch_add(1, Ordering::Relaxed);
+                    });
+                if count >= world.resource::<Counter>().stop_after {
+                    world
+                        .resource::<Counter>()
+                        .waiting
+                        .main_waiting
+                        .store(true, Ordering::Release);
+                }
+                true
+            }));
+        let (send, receive) = async_channel::bounded(1);
+        assert!(update_and_return(app, &send, &progress));
+        let _app = receive.try_recv().unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        assert_eq!(tails.load(Ordering::Relaxed), 4);
     }
 
     #[test]

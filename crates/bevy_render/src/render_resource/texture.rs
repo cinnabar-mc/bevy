@@ -88,6 +88,11 @@ pub struct SurfaceTexture {
 }
 
 impl SurfaceTexture {
+    /// Presents this frame directly on the calling thread, bypassing the background present worker.
+    pub fn present_direct(self, queue: &RenderQueue) {
+        self.present(queue);
+    }
+
     /// Transfers the drawable to its surface's worker after queue submission.
     #[cfg(target_os = "windows")]
     pub fn present_in_tail(self, queue: RenderQueue) {
